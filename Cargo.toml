@@ -1,0 +1,10 @@
+[package]
+name = "zuno"
+version = "0.1.0"
+edition = "2024"
+description = "Zuno: a small, friendly programming language (early work in progress)"
+license = "MIT"
+repository = "https://github.com/webdomain0126/zuno-lang"
+authors = ["Tisa Akhter"]
+
+[dependencies]
