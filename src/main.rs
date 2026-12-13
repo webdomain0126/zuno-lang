@@ -1,8 +1,10 @@
 //! Zuno: the front door.
 //!
 //! Shows the `zuno>` prompt, reads one line at a time, and answers.
-//! For now (V1, Task 1) it only repeats what you typed; the lexer,
-//! parser and interpreter come in the next tasks.
+//! For now (V1, Task 2) it shows the tokens the lexer found; the parser
+//! and interpreter come in the next tasks.
+
+mod lexer;
 
 use std::io::{self, BufRead, Write};
 
@@ -24,9 +26,13 @@ fn respond(line: &str) -> Reply {
     match line {
         "" => Reply::Nothing,
         "exit" | "quit" => Reply::Quit,
-        _ => Reply::Say(format!(
-            "you typed: {line}  (calculating comes in the next task)"
-        )),
+        _ => match lexer::tokenize(line) {
+            Ok(tokens) => {
+                let parts: Vec<String> = tokens.iter().map(|t| t.kind.to_string()).collect();
+                Reply::Say(format!("tokens: {}", parts.join(" ")))
+            }
+            Err(err) => Reply::Say(err.to_string()),
+        },
     }
 }
 
@@ -85,10 +91,18 @@ mod tests {
     }
 
     #[test]
-    fn other_lines_are_repeated() {
+    fn a_line_shows_its_tokens() {
         assert_eq!(
-            respond("1 + 2\n"),
-            Reply::Say("you typed: 1 + 2  (calculating comes in the next task)".to_string())
+            respond("(1 + 2.5) * 3\n"),
+            Reply::Say("tokens: ( 1 + 2.5 ) * 3".to_string())
+        );
+    }
+
+    #[test]
+    fn a_mistake_shows_where_it_is() {
+        assert_eq!(
+            respond("2 & 3"),
+            Reply::Say("error at 3: unexpected character '&'".to_string())
         );
     }
 }
