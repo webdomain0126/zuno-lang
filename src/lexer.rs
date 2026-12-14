@@ -6,11 +6,13 @@
 
 use std::fmt;
 
+use crate::number::{self, Number};
+
 /// The kinds of token Zuno V1 understands.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
-    /// A number like `7`, `42` or `2.5`.
-    Number(f64),
+    /// A number like `7`, `42` or `2.5`, stored exactly.
+    Number(Number),
     /// `+`
     Plus,
     /// `-`
@@ -50,7 +52,7 @@ impl fmt::Display for LexError {
 impl fmt::Display for TokenKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TokenKind::Number(n) => write!(f, "{}", format_number(*n)),
+            TokenKind::Number(n) => write!(f, "{}", number::format(n)),
             TokenKind::Plus => write!(f, "+"),
             TokenKind::Minus => write!(f, "-"),
             TokenKind::Star => write!(f, "*"),
@@ -58,15 +60,6 @@ impl fmt::Display for TokenKind {
             TokenKind::LeftParen => write!(f, "("),
             TokenKind::RightParen => write!(f, ")"),
         }
-    }
-}
-
-/// Shows a number the friendly way: `7` instead of `7.0`, `2.5` stays `2.5`.
-pub fn format_number(n: f64) -> String {
-    if n.fract() == 0.0 && n.abs() < 1e15 {
-        format!("{}", n as i64)
-    } else {
-        format!("{n}")
     }
 }
 
@@ -122,11 +115,8 @@ pub fn tokenize(text: &str) -> Result<Vec<Token>, LexError> {
                 }
             }
             let text: String = chars[start..i].iter().collect();
-            let value: f64 = text
-                .parse()
-                .expect("digits with at most one dot always parse");
             tokens.push(Token {
-                kind: TokenKind::Number(value),
+                kind: TokenKind::Number(number::parse(&text)),
                 pos,
             });
             continue;
@@ -162,6 +152,11 @@ mod tests {
     use super::*;
     use TokenKind::*;
 
+    /// A number token, written as text: `n("2.5")`.
+    fn n(text: &str) -> TokenKind {
+        Number(number::parse(text))
+    }
+
     /// Just the kinds, to keep tests short.
     fn kinds(text: &str) -> Vec<TokenKind> {
         tokenize(text)
@@ -191,11 +186,11 @@ mod tests {
 
     #[test]
     fn numbers_whole_and_decimal() {
-        assert_eq!(kinds("7"), vec![Number(7.0)]);
-        assert_eq!(kinds("42"), vec![Number(42.0)]);
-        assert_eq!(kinds("2.5"), vec![Number(2.5)]);
-        assert_eq!(kinds("0.5"), vec![Number(0.5)]);
-        assert_eq!(kinds("0"), vec![Number(0.0)]);
+        assert_eq!(kinds("7"), vec![n("7")]);
+        assert_eq!(kinds("42"), vec![n("42")]);
+        assert_eq!(kinds("2.5"), vec![n("2.5")]);
+        assert_eq!(kinds("0.5"), vec![n("0.5")]);
+        assert_eq!(kinds("0"), vec![n("0")]);
     }
 
     #[test]
@@ -207,15 +202,7 @@ mod tests {
     fn a_full_line() {
         assert_eq!(
             kinds("(1 + 2.5) * 3"),
-            vec![
-                LeftParen,
-                Number(1.0),
-                Plus,
-                Number(2.5),
-                RightParen,
-                Star,
-                Number(3.0)
-            ]
+            vec![LeftParen, n("1"), Plus, n("2.5"), RightParen, Star, n("3")]
         );
     }
 
@@ -264,10 +251,12 @@ mod tests {
     }
 
     #[test]
-    fn numbers_print_friendly() {
-        assert_eq!(format_number(7.0), "7");
-        assert_eq!(format_number(-3.0), "-3");
-        assert_eq!(format_number(2.5), "2.5");
-        assert_eq!(format_number(0.1 + 0.2), "0.30000000000000004");
+    fn numbers_show_the_friendly_way() {
+        let shown: Vec<String> = tokenize("7.0 2.50 0.1")
+            .unwrap()
+            .iter()
+            .map(|t| t.kind.to_string())
+            .collect();
+        assert_eq!(shown, vec!["7", "2.5", "0.1"]);
     }
 }

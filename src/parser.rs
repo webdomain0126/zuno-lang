@@ -24,7 +24,8 @@
 
 use std::fmt;
 
-use crate::lexer::{Token, TokenKind, format_number};
+use crate::lexer::{Token, TokenKind};
+use crate::number::{self, Number};
 
 /// The four calculations between two values.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,7 +52,7 @@ impl fmt::Display for BinaryOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// A plain number: `7`
-    Number(f64),
+    Number(Number),
     /// A minus in front of something: `-5`, `-(1 + 2)`
     Negate(Box<Expr>),
     /// Two parts joined by an operator: `1 + 2`.
@@ -70,7 +71,7 @@ pub enum Expr {
 impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Expr::Number(n) => write!(f, "{}", format_number(*n)),
+            Expr::Number(n) => write!(f, "{}", number::format(n)),
             Expr::Negate(inner) => write!(f, "(-{inner})"),
             Expr::Binary {
                 op, left, right, ..
@@ -97,8 +98,19 @@ impl fmt::Display for ParseError {
 /// `((((((...` cannot crash Zuno by using up all its memory.
 const MAX_DEPTH: usize = 200;
 
+/// How many tokens one line may have. Every operator makes the tree one
+/// level deeper, and a tree that is too deep would crash Zuno while
+/// calculating, so very long lines get a clear error instead.
+pub const MAX_TOKENS: usize = 10_000;
+
 /// Builds the tree for one line of tokens, or explains the first mistake.
 pub fn parse(tokens: &[Token]) -> Result<Expr, ParseError> {
+    if let Some(token) = tokens.get(MAX_TOKENS) {
+        return Err(ParseError {
+            pos: token.pos,
+            message: format!("this line is too long: more than {MAX_TOKENS} numbers and symbols"),
+        });
+    }
     let mut parser = Parser {
         tokens,
         next: 0,
@@ -390,12 +402,24 @@ mod tests {
 
     #[test]
     fn very_deep_lines_give_an_error_not_a_crash() {
-        let deep = format!("{}1{}", "(".repeat(5000), ")".repeat(5000));
+        let deep = format!("{}1{}", "(".repeat(300), ")".repeat(300));
         assert!(error(&deep).message.starts_with("too deep"));
-        let minuses = format!("{}1", "-".repeat(5000));
+        let minuses = format!("{}1", "-".repeat(300));
         assert!(error(&minuses).message.starts_with("too deep"));
         // A normal amount is fine.
         let ok = format!("{}1{}", "(".repeat(50), ")".repeat(50));
         assert_eq!(tree(&ok), "1");
+    }
+
+    #[test]
+    fn very_long_lines_give_an_error_not_a_crash() {
+        // 5,001 numbers and 5,000 pluses = 10,001 tokens: one too many.
+        let too_long = vec!["1"; 5001].join("+");
+        let e = error(&too_long);
+        assert!(e.message.starts_with("this line is too long"));
+
+        // Exactly the limit is fine.
+        let ok = format!("{}+1", vec!["1"; 4999].join("+")); // 9,999 tokens
+        assert!(parse(&tokenize(&ok).unwrap()).is_ok());
     }
 }

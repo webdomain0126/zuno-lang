@@ -1,10 +1,12 @@
 //! Zuno: the front door.
 //!
 //! Shows the `zuno>` prompt, reads one line at a time, and answers.
-//! For now (V1, Task 3) it shows the tree the parser built, with brackets
-//! that show the order; the interpreter (calculating) comes in Task 4.
+//! Every line goes through the three parts: lexer → parser → interpreter.
+//! Numbers are exact (see `number.rs`): `0.1 + 0.2` is `0.3`.
 
+mod interpreter;
 mod lexer;
+mod number;
 mod parser;
 
 use std::io::{self, BufRead, Write};
@@ -36,12 +38,31 @@ fn respond(line: &str) -> Reply {
     }
 }
 
+/// Stack memory for working on one line. Trees are walked by functions
+/// that call themselves, and each level needs a little stack. Windows
+/// gives a program only 1 MB, which a long line could use up, so every
+/// line gets its own thread with plenty of room (like Rust's own compiler).
+const LINE_STACK_SIZE: usize = 64 * 1024 * 1024;
+
+/// Runs one line on its own thread with a big stack.
+fn run(line: &str) -> Result<String, String> {
+    let line = line.to_string();
+    std::thread::Builder::new()
+        .name("zuno-line".to_string())
+        .stack_size(LINE_STACK_SIZE)
+        .spawn(move || run_line(&line))
+        .map_err(|e| format!("error: could not start working on the line: {e}"))?
+        .join()
+        .unwrap_or_else(|_| Err("error: something went wrong inside Zuno".to_string()))
+}
+
 /// The three parts, one after the other. Any mistake stops the line and
 /// comes back as an error message.
-fn run(line: &str) -> Result<String, String> {
+fn run_line(line: &str) -> Result<String, String> {
     let tokens = lexer::tokenize(line).map_err(|e| e.to_string())?;
     let tree = parser::parse(&tokens).map_err(|e| e.to_string())?;
-    Ok(format!("tree: {tree}"))
+    let answer = interpreter::evaluate(&tree).map_err(|e| e.to_string())?;
+    Ok(number::format(&answer))
 }
 
 fn main() {
@@ -99,10 +120,16 @@ mod tests {
     }
 
     #[test]
-    fn a_line_shows_its_tree() {
+    fn a_line_shows_its_answer() {
+        assert_eq!(respond("1 + 2 * 3\n"), Reply::Say("7".to_string()));
+        assert_eq!(respond("0.1 + 0.2"), Reply::Say("0.3".to_string()));
+    }
+
+    #[test]
+    fn a_calculation_mistake_shows_where_it_is() {
         assert_eq!(
-            respond("1 + 2 * 3\n"),
-            Reply::Say("tree: (1 + (2 * 3))".to_string())
+            respond("8 / 0"),
+            Reply::Say("error at 3: division by zero".to_string())
         );
     }
 
@@ -128,5 +155,12 @@ mod tests {
             respond("2 & 3"),
             Reply::Say("error at 3: unexpected character '&'".to_string())
         );
+    }
+
+    #[test]
+    fn the_longest_allowed_line_works() {
+        // 5,000 ones joined by 4,999 pluses: 9,999 tokens, a very deep tree.
+        let line = vec!["1"; 5000].join("+");
+        assert_eq!(respond(&line), Reply::Say("5000".to_string()));
     }
 }
