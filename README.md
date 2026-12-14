@@ -20,10 +20,12 @@ cargo run
 
 ```
 Zuno 0.1.0 — type a calculation, or "exit" to quit
-zuno> (1 + 2.5) * 3
-tokens: ( 1 + 2.5 ) * 3
-zuno> 2 & 3
-error at 3: unexpected character '&'
+zuno> 1 + 2 * 3
+tree: (1 + (2 * 3))
+zuno> (1 + 2) * 3
+tree: ((1 + 2) * 3)
+zuno> 2 +
+error at 3: expected a number after '+'
 zuno> exit
 bye!
 ```

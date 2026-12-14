@@ -1,10 +1,11 @@
 //! Zuno: the front door.
 //!
 //! Shows the `zuno>` prompt, reads one line at a time, and answers.
-//! For now (V1, Task 2) it shows the tokens the lexer found; the parser
-//! and interpreter come in the next tasks.
+//! For now (V1, Task 3) it shows the tree the parser built, with brackets
+//! that show the order; the interpreter (calculating) comes in Task 4.
 
 mod lexer;
+mod parser;
 
 use std::io::{self, BufRead, Write};
 
@@ -22,18 +23,25 @@ enum Reply {
 /// Decides what to do with one line. Kept separate from the
 /// keyboard and screen so it is easy to test.
 fn respond(line: &str) -> Reply {
-    let line = line.trim();
-    match line {
+    // Only the newline at the end is removed: spaces at the start stay,
+    // so error positions match what the user sees on the screen.
+    let line = line.trim_end_matches(['\n', '\r']);
+    match line.trim() {
         "" => Reply::Nothing,
         "exit" | "quit" => Reply::Quit,
-        _ => match lexer::tokenize(line) {
-            Ok(tokens) => {
-                let parts: Vec<String> = tokens.iter().map(|t| t.kind.to_string()).collect();
-                Reply::Say(format!("tokens: {}", parts.join(" ")))
-            }
-            Err(err) => Reply::Say(err.to_string()),
-        },
+        _ => Reply::Say(match run(line) {
+            Ok(text) => text,
+            Err(error) => error,
+        }),
     }
+}
+
+/// The three parts, one after the other. Any mistake stops the line and
+/// comes back as an error message.
+fn run(line: &str) -> Result<String, String> {
+    let tokens = lexer::tokenize(line).map_err(|e| e.to_string())?;
+    let tree = parser::parse(&tokens).map_err(|e| e.to_string())?;
+    Ok(format!("tree: {tree}"))
 }
 
 fn main() {
@@ -91,10 +99,26 @@ mod tests {
     }
 
     #[test]
-    fn a_line_shows_its_tokens() {
+    fn a_line_shows_its_tree() {
         assert_eq!(
-            respond("(1 + 2.5) * 3\n"),
-            Reply::Say("tokens: ( 1 + 2.5 ) * 3".to_string())
+            respond("1 + 2 * 3\n"),
+            Reply::Say("tree: (1 + (2 * 3))".to_string())
+        );
+    }
+
+    #[test]
+    fn a_parser_mistake_shows_where_it_is() {
+        assert_eq!(
+            respond("2 +\r\n"),
+            Reply::Say("error at 3: expected a number after '+'".to_string())
+        );
+    }
+
+    #[test]
+    fn positions_count_spaces_at_the_start() {
+        assert_eq!(
+            respond("  2 & 3"),
+            Reply::Say("error at 5: unexpected character '&'".to_string())
         );
     }
 
