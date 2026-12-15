@@ -1,18 +1,30 @@
 //! Part 1 of Zuno: the lexer.
 //!
-//! The lexer reads the text one character at a time and cuts it into
-//! tokens: `(1 + 2.5) * 3` becomes `( 1 + 2.5 ) * 3`. Spaces are skipped.
-//! Every token remembers its position, so errors can point to it.
+//! The lexer reads the code one character at a time and cuts it into
+//! tokens: `let price = 2.5` becomes `let` `price` `=` `2.5`.
+//! Spaces are skipped, `//` comments are skipped to the end of the line,
+//! and every token remembers its line and column, so errors can point to it.
 
 use std::fmt;
 
+use crate::error::{Pos, ZunoError};
 use crate::number::{self, Number};
 
-/// The kinds of token Zuno V1 understands.
+/// The kinds of token Zuno understands.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     /// A number like `7`, `42` or `2.5`, stored exactly.
     Number(Number),
+    /// A name like `price` or `total_2`.
+    Name(String),
+    /// The word `let`: creates a variable that never changes.
+    Let,
+    /// The word `var`: creates a variable that can change.
+    Var,
+    /// The word `print`: shows a value.
+    Print,
+    /// `=`
+    Equals,
     /// `+`
     Plus,
     /// `-`
@@ -25,63 +37,85 @@ pub enum TokenKind {
     LeftParen,
     /// `)`
     RightParen,
+    /// The end of a line: one instruction ends here.
+    Newline,
 }
 
-/// One token: what it is, and where it starts in the line.
+/// One token: what it is, and where it starts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Token {
     pub kind: TokenKind,
-    /// Position of the first character, counting from 1 (for humans).
-    pub pos: usize,
-}
-
-/// A mistake in the text, with the position where it was found.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LexError {
-    /// Position counting from 1.
-    pub pos: usize,
-    pub message: String,
-}
-
-impl fmt::Display for LexError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "error at {}: {}", self.pos, self.message)
-    }
+    pub pos: Pos,
 }
 
 impl fmt::Display for TokenKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TokenKind::Number(n) => write!(f, "{}", number::format(n)),
+            TokenKind::Name(name) => write!(f, "{name}"),
+            TokenKind::Let => write!(f, "let"),
+            TokenKind::Var => write!(f, "var"),
+            TokenKind::Print => write!(f, "print"),
+            TokenKind::Equals => write!(f, "="),
             TokenKind::Plus => write!(f, "+"),
             TokenKind::Minus => write!(f, "-"),
             TokenKind::Star => write!(f, "*"),
             TokenKind::Slash => write!(f, "/"),
             TokenKind::LeftParen => write!(f, "("),
             TokenKind::RightParen => write!(f, ")"),
+            TokenKind::Newline => write!(f, "end of line"),
         }
     }
 }
 
-/// Cuts one line of text into tokens, or explains the first mistake.
-pub fn tokenize(text: &str) -> Result<Vec<Token>, LexError> {
-    // Work with characters (not bytes), so positions are right for any letter.
+/// Words with a special meaning, which cannot be used as names.
+pub const KEYWORDS: [&str; 3] = ["let", "var", "print"];
+
+/// Cuts code into tokens, or explains the first mistake.
+pub fn tokenize(text: &str) -> Result<Vec<Token>, ZunoError> {
+    // Work with characters (not bytes), so columns are right for any letter.
     let chars: Vec<char> = text.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0; // index in `chars`, counting from 0 (for the computer)
+    let mut line = 1; // counting from 1 (for humans)
+    let mut line_start = 0; // index where the current line starts
 
     while i < chars.len() {
         let c = chars[i];
-        let pos = i + 1; // the same place, counting from 1 (for humans)
+        let pos = Pos::new(line, i - line_start + 1);
 
-        // Spaces mean nothing here: skip them.
+        // A new line ends an instruction. `\r\n` (Windows) counts as one.
+        if c == '\n' || c == '\r' {
+            tokens.push(Token {
+                kind: TokenKind::Newline,
+                pos,
+            });
+            if c == '\r' && chars.get(i + 1) == Some(&'\n') {
+                i += 1;
+            }
+            i += 1;
+            line += 1;
+            line_start = i;
+            continue;
+        }
+
+        // Other spaces mean nothing here: skip them.
         if c.is_whitespace() {
             i += 1;
             continue;
         }
 
+        // A comment: `//` to the end of the line is for humans only.
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
+                i += 1;
+            }
+            continue;
+        }
+
         // One-character tokens.
         let single = match c {
+            '=' => Some(TokenKind::Equals),
             '+' => Some(TokenKind::Plus),
             '-' => Some(TokenKind::Minus),
             '*' => Some(TokenKind::Star),
@@ -105,14 +139,21 @@ pub fn tokenize(text: &str) -> Result<Vec<Token>, LexError> {
             if i < chars.len() && chars[i] == '.' {
                 i += 1; // the dot
                 if i >= chars.len() || !chars[i].is_ascii_digit() {
-                    return Err(LexError {
-                        pos: i, // the dot's position, counting from 1
-                        message: "expected a digit after '.'".to_string(),
-                    });
+                    return Err(ZunoError::new(
+                        Pos::new(line, i - line_start), // the dot's column
+                        "expected a digit after '.'",
+                    ));
                 }
                 while i < chars.len() && chars[i].is_ascii_digit() {
                     i += 1;
                 }
+            }
+            // A letter right after a number, like `2price`, is a mistake.
+            if i < chars.len() && is_name_char(chars[i]) {
+                return Err(ZunoError::new(
+                    pos,
+                    "a name cannot start with a digit (try price2, not 2price)",
+                ));
             }
             let text: String = chars[start..i].iter().collect();
             tokens.push(Token {
@@ -122,29 +163,45 @@ pub fn tokenize(text: &str) -> Result<Vec<Token>, LexError> {
             continue;
         }
 
+        // Names and keywords: a letter or `_`, then letters, digits or `_`.
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && is_name_char(chars[i]) {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let kind = match word.as_str() {
+                "let" => TokenKind::Let,
+                "var" => TokenKind::Var,
+                "print" => TokenKind::Print,
+                _ => TokenKind::Name(word),
+            };
+            tokens.push(Token { kind, pos });
+            continue;
+        }
+
         // A dot right after a number like `1.2` means a second dot: `1.2.3`.
         if c == '.' && i > 0 && chars[i - 1].is_ascii_digit() {
-            return Err(LexError {
-                pos,
-                message: "a number can have only one '.'".to_string(),
-            });
+            return Err(ZunoError::new(pos, "a number can have only one '.'"));
         }
 
         // A number must start with a digit: `.5` is not allowed.
         if c == '.' {
-            return Err(LexError {
+            return Err(ZunoError::new(
                 pos,
-                message: "a number must start with a digit (write 0.5, not .5)".to_string(),
-            });
+                "a number must start with a digit (write 0.5, not .5)",
+            ));
         }
 
-        return Err(LexError {
-            pos,
-            message: format!("unexpected character '{c}'"),
-        });
+        return Err(ZunoError::new(pos, format!("unexpected character '{c}'")));
     }
 
     Ok(tokens)
+}
+
+/// Letters, digits and `_` can appear inside a name.
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 #[cfg(test)]
@@ -157,6 +214,11 @@ mod tests {
         Number(number::parse(text))
     }
 
+    /// A name token: `name("price")`.
+    fn name(text: &str) -> TokenKind {
+        Name(text.to_string())
+    }
+
     /// Just the kinds, to keep tests short.
     fn kinds(text: &str) -> Vec<TokenKind> {
         tokenize(text)
@@ -166,9 +228,11 @@ mod tests {
             .collect()
     }
 
-    fn error(text: &str) -> LexError {
+    fn error(text: &str) -> ZunoError {
         tokenize(text).unwrap_err()
     }
+
+    // ---- V1: numbers and symbols ----
 
     #[test]
     fn empty_text_has_no_tokens() {
@@ -179,8 +243,8 @@ mod tests {
     #[test]
     fn all_symbols() {
         assert_eq!(
-            kinds("+ - * / ( )"),
-            vec![Plus, Minus, Star, Slash, LeftParen, RightParen]
+            kinds("= + - * / ( )"),
+            vec![Equals, Plus, Minus, Star, Slash, LeftParen, RightParen]
         );
     }
 
@@ -199,55 +263,32 @@ mod tests {
     }
 
     #[test]
-    fn a_full_line() {
-        assert_eq!(
-            kinds("(1 + 2.5) * 3"),
-            vec![LeftParen, n("1"), Plus, n("2.5"), RightParen, Star, n("3")]
-        );
-    }
-
-    #[test]
-    fn positions_count_from_one() {
+    fn columns_count_from_one() {
         let tokens = tokenize("12 + 3").unwrap();
-        let positions: Vec<usize> = tokens.iter().map(|t| t.pos).collect();
-        assert_eq!(positions, vec![1, 4, 6]);
+        let cols: Vec<usize> = tokens.iter().map(|t| t.pos.col).collect();
+        assert_eq!(cols, vec![1, 4, 6]);
     }
 
     #[test]
     fn unknown_character_is_an_error_with_its_position() {
         let e = error("2 & 3");
-        assert_eq!(e.pos, 3);
-        assert_eq!(e.to_string(), "error at 3: unexpected character '&'");
+        assert_eq!(e.pos, Pos::new(1, 3));
+        assert_eq!(e.short(), "error at 3: unexpected character '&'");
     }
 
     #[test]
-    fn a_number_must_start_with_a_digit() {
-        let e = error(".5");
-        assert_eq!(e.pos, 1);
-        assert!(e.message.contains("write 0.5"));
+    fn number_mistakes() {
+        assert!(error(".5").message.contains("write 0.5"));
+        assert_eq!(error("2.").message, "expected a digit after '.'");
+        assert_eq!(error("2.").pos.col, 2);
+        assert_eq!(error("1.2.3").message, "a number can have only one '.'");
+        assert_eq!(error("1.2.3").pos.col, 4);
     }
 
     #[test]
-    fn a_dot_needs_a_digit_after_it() {
-        let e = error("2.");
-        assert_eq!(e.pos, 2);
-        assert_eq!(e.message, "expected a digit after '.'");
-        assert_eq!(error("3.+1").pos, 2);
-    }
-
-    #[test]
-    fn two_dots_are_an_error() {
-        // `1.2` is read, then the second dot is a mistake.
-        let e = error("1.2.3");
-        assert_eq!(e.pos, 4);
-        assert_eq!(e.message, "a number can have only one '.'");
-    }
-
-    #[test]
-    fn positions_count_letters_not_bytes() {
-        // 'é' takes 2 bytes, but it is one character for a human.
-        assert_eq!(error("é + 1").pos, 1);
-        assert_eq!(error("1 + é").pos, 5);
+    fn columns_count_letters_not_bytes() {
+        assert_eq!(error("é + 1").pos.col, 1);
+        assert_eq!(error("1 + é").pos.col, 5);
     }
 
     #[test]
@@ -258,5 +299,77 @@ mod tests {
             .map(|t| t.kind.to_string())
             .collect();
         assert_eq!(shown, vec!["7", "2.5", "0.1"]);
+    }
+
+    // ---- V2: names, keywords, lines, comments ----
+
+    #[test]
+    fn names_and_keywords() {
+        assert_eq!(
+            kinds("let price = 120"),
+            vec![Let, name("price"), Equals, n("120")]
+        );
+        assert_eq!(kinds("var total"), vec![Var, name("total")]);
+        assert_eq!(
+            kinds("print(total)"),
+            vec![Print, LeftParen, name("total"), RightParen]
+        );
+    }
+
+    #[test]
+    fn name_rules() {
+        assert_eq!(kinds("total_2"), vec![name("total_2")]);
+        assert_eq!(kinds("_hidden"), vec![name("_hidden")]);
+        assert_eq!(kinds("myTax"), vec![name("myTax")]);
+        // Upper and lower case are different names.
+        assert_eq!(kinds("Price price"), vec![name("Price"), name("price")]);
+        // A keyword inside a longer name is just a name.
+        assert_eq!(
+            kinds("letter printer"),
+            vec![name("letter"), name("printer")]
+        );
+    }
+
+    #[test]
+    fn a_name_cannot_start_with_a_digit() {
+        let e = error("let 2price = 1");
+        assert_eq!(e.pos.col, 5);
+        assert!(e.message.contains("cannot start with a digit"));
+    }
+
+    #[test]
+    fn new_lines_end_instructions_and_count_lines() {
+        let tokens = tokenize("let a = 1\nprint(a)").unwrap();
+        assert_eq!(tokens[4].kind, Newline);
+        let print = &tokens[5];
+        assert_eq!(print.kind, Print);
+        assert_eq!(print.pos, Pos::new(2, 1));
+    }
+
+    #[test]
+    fn windows_line_endings_count_once() {
+        let tokens = tokenize("1\r\n2").unwrap();
+        let kinds: Vec<TokenKind> = tokens.iter().map(|t| t.kind.clone()).collect();
+        assert_eq!(kinds, vec![n("1"), Newline, n("2")]);
+        assert_eq!(tokens[2].pos, Pos::new(2, 1));
+    }
+
+    #[test]
+    fn comments_are_skipped() {
+        assert_eq!(
+            kinds("let tax = 0.15 // VAT"),
+            vec![Let, name("tax"), Equals, n("0.15")]
+        );
+        assert_eq!(kinds("// only a comment"), vec![]);
+        // The new line after a comment is still there.
+        assert_eq!(kinds("1 // one\n2"), vec![n("1"), Newline, n("2")]);
+        // One slash is still division.
+        assert_eq!(kinds("6 / 2"), vec![n("6"), Slash, n("2")]);
+    }
+
+    #[test]
+    fn errors_on_later_lines_have_the_right_line() {
+        let e = error("let a = 1\nlet b = 2 & 3");
+        assert_eq!(e.pos, Pos::new(2, 11));
     }
 }

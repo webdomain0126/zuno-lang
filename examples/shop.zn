@@ -1,0 +1,11 @@
+// shop.zn: a small shop bill in Zuno
+// Run it with: zuno run examples/shop.zn
+
+let tax = 0.15        // VAT: fixed, so it uses let
+var total = 0         // the bill grows, so it uses var
+
+total = total + 120   // a book
+total = total + 80    // a pen set
+
+print(total)              // 200
+print(total * (1 + tax))  // 230

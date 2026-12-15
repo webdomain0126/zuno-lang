@@ -1,0 +1,5 @@
+// mistake.zn: what a Zuno error looks like
+// Run it with: zuno run examples/mistake.zn
+
+let price = 100
+print(prise)          // a typo
