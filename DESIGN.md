@@ -80,6 +80,16 @@ Functions are created at the top level, and can be used above where they are wri
 Variables made inside `{ }` disappear when the block ends. A name that is still in sight
 cannot be created again (no hidden "shadowing"), so one name always means one thing.
 
+## Text
+
+- Text goes in double quotes, `"Hello"`, like Go, Rust and TypeScript. Escapes: `\n` (new
+  line), `\t` (tab), `\"` and `\\`. Text must end on the same line.
+- `+` joins two texts. **Text + number is an error**: in some languages `"5" + 1` quietly
+  gives `"51"` or `6`, a classic silent wrong answer. In Zuno you write `"Total: " + text(200)`,
+  so the intent is always clear.
+- `len(text)` counts letters, not bytes: `len("ঢাকা")` is 4.
+- `text` and `len` are built in, so they cannot be used as names.
+
 ## Errors
 
 - Positions count from 1 (line 1, column 1), because people count from 1.

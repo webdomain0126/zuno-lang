@@ -26,14 +26,17 @@ use crate::parser::{BinaryOp, Expr, Function, LogicOp, Stmt};
 pub enum Value {
     Number(Number),
     Bool(bool),
+    Text(String),
 }
 
 impl Value {
-    /// How the value is shown: `7`, `2.5`, `true`.
+    /// How the value is shown: `7`, `2.5`, `true`, `Hello` (text without
+    /// its quotes).
     pub fn show(&self) -> String {
         match self {
             Value::Number(n) => number::format(n),
             Value::Bool(b) => b.to_string(),
+            Value::Text(t) => t.clone(),
         }
     }
 
@@ -42,6 +45,7 @@ impl Value {
         match self {
             Value::Number(_) => "a number",
             Value::Bool(_) => "true/false",
+            Value::Text(_) => "text",
         }
     }
 }
@@ -62,6 +66,10 @@ enum Flow {
     Next,
     Return(Option<Value>),
 }
+
+/// Functions built into Zuno: `text(5)` turns a value into text, and
+/// `len("Tisa")` counts the letters in a text.
+pub const BUILT_IN: [&str; 2] = ["text", "len"];
 
 /// The deepest that function calls may go inside each other.
 pub const MAX_CALLS: usize = 1_000;
@@ -341,13 +349,16 @@ impl Interpreter {
         match expr {
             Expr::Number { value, .. } => Ok(Value::Number(value.clone())),
             Expr::Bool { value, .. } => Ok(Value::Bool(*value)),
+            Expr::Text { value, .. } => Ok(Value::Text(value.clone())),
 
             Expr::Variable { name, pos } => match self.find(name) {
                 Some(variable) => Ok(variable.value.clone()),
-                None if self.functions.contains_key(name) => Err(ZunoError::new(
-                    *pos,
-                    format!("'{name}' is a function: call it with brackets, like {name}(...)"),
-                )),
+                None if self.functions.contains_key(name) || BUILT_IN.contains(&name.as_str()) => {
+                    Err(ZunoError::new(
+                        *pos,
+                        format!("'{name}' is a function: call it with brackets, like {name}(...)"),
+                    ))
+                }
                 None => Err(self.unknown_name(name, *pos)),
             },
 
@@ -434,6 +445,9 @@ impl Interpreter {
         pos: Pos,
         show: &mut dyn FnMut(&str),
     ) -> Result<Option<Value>, ZunoError> {
+        if BUILT_IN.contains(&name) {
+            return self.built_in(name, args, pos, show).map(Some);
+        }
         let Some(function) = self.functions.get(name).cloned() else {
             if self.find(name).is_some() {
                 return Err(ZunoError::new(
@@ -441,7 +455,8 @@ impl Interpreter {
                     format!("'{name}' is a variable, not a function"),
                 ));
             }
-            let message = match closest(name, self.functions.keys().map(String::as_str)) {
+            let names = self.functions.keys().map(String::as_str).chain(BUILT_IN);
+            let message = match closest(name, names) {
                 Some(close) => format!("'{name}' doesn't exist. Did you mean '{close}'?"),
                 None => {
                     format!("'{name}' doesn't exist. Create it first, like: fn {name}() {{ ... }}")
@@ -500,6 +515,33 @@ impl Interpreter {
         }
     }
 
+    /// `text(value)` and `len(text)`.
+    fn built_in(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        pos: Pos,
+        show: &mut dyn FnMut(&str),
+    ) -> Result<Value, ZunoError> {
+        if args.len() != 1 {
+            return Err(ZunoError::new(
+                pos,
+                format!("'{name}' needs 1 value, but got {}", args.len()),
+            ));
+        }
+        let value = self.evaluate(&args[0], show)?;
+        match (name, value) {
+            ("text", value) => Ok(Value::Text(value.show())),
+            ("len", Value::Text(t)) => Ok(Value::Number(Number::from_integer(
+                t.chars().count().into(),
+            ))),
+            (_, other) => Err(ZunoError::new(
+                args[0].start(),
+                format!("'{name}' needs text, but got {}", other.kind()),
+            )),
+        }
+    }
+
     // ---- the notebook ----
 
     /// Writes a new variable in the innermost block (or the top level).
@@ -511,9 +553,10 @@ impl Interpreter {
         };
     }
 
-    /// Is this name already used by a variable in sight, or a function?
+    /// Is this name already used by a variable in sight, a function, or a
+    /// function built into Zuno?
     fn is_known(&self, name: &str) -> bool {
-        self.find(name).is_some() || self.functions.contains_key(name)
+        self.find(name).is_some() || self.functions.contains_key(name) || BUILT_IN.contains(&name)
     }
 
     /// The variables in sight right now: the blocks we are inside (newest
@@ -572,6 +615,20 @@ fn binary(op: BinaryOp, left: Value, right: Value, pos: Pos) -> Result<Value, Zu
             let same = left == right;
             Ok(Value::Bool(if op == Equal { same } else { !same }))
         }
+        // `+` joins two texts.
+        Add if matches!((&left, &right), (Value::Text(_), Value::Text(_))) => {
+            let (Value::Text(a), Value::Text(b)) = (left, right) else {
+                unreachable!("checked above")
+            };
+            Ok(Value::Text(a + &b))
+        }
+        Add if matches!(left, Value::Text(_)) || matches!(right, Value::Text(_)) => {
+            Err(ZunoError::new(
+                pos,
+                "'+' can't join text and a number. Turn the number into text first, \
+                 like: \"Total: \" + text(200)",
+            ))
+        }
         _ => {
             let (Value::Number(a), Value::Number(b)) = (&left, &right) else {
                 let wrong = if matches!(left, Value::Number(_)) {
@@ -620,23 +677,33 @@ fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a s
         .map(|(_, k)| k)
 }
 
-/// How many single-letter changes (add, remove, replace) turn `a` into `b`.
-/// `prise` → `price` is 1. Upper and lower case count as different letters.
+/// How many single-letter changes turn `a` into `b`: add, remove, replace,
+/// or swap two letters next to each other. `prise` → `price` is 1, and
+/// `lne` → `len` is 1. Upper and lower case count as different letters.
 fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.iter().enumerate() {
-        let mut current = vec![i + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let replace = previous[j] + usize::from(ca != cb);
-            let remove = previous[j + 1] + 1;
-            let add = current[j] + 1;
-            current.push(replace.min(remove).min(add));
-        }
-        previous = current;
+    // d[i][j] = the changes from the first i letters of a to the first j of b.
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
     }
-    previous[b.len()]
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let replace = d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            let remove = d[i - 1][j] + 1;
+            let add = d[i][j - 1] + 1;
+            let mut best = replace.min(remove).min(add);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(d[i - 2][j - 2] + 1); // a swap
+            }
+            d[i][j] = best;
+        }
+    }
+    d[a.len()][b.len()]
 }
 
 #[cfg(test)]
@@ -1064,5 +1131,102 @@ ad"
     fn edit_distances() {
         assert_eq!(edit_distance("prise", "price"), 1);
         assert_eq!(edit_distance("kitten", "sitting"), 3);
+        assert_eq!(edit_distance("lne", "len"), 1); // a swap
+        assert_eq!(edit_distance("totla", "total"), 1);
+        assert_eq!(edit_distance("abc", ""), 3);
+        assert_eq!(edit_distance("", ""), 0);
+    }
+
+    // ---- text ----
+
+    #[test]
+    fn text_values_and_joining() {
+        assert_eq!(calc("print(\"Hello\")"), "Hello");
+        assert_eq!(
+            calc("let name = \"Tisa\"\nprint(\"Hello, \" + name)"),
+            "Hello, Tisa"
+        );
+        assert_eq!(calc("\"a\" + \"b\" + \"c\""), "abc");
+        assert_eq!(calc("print(\"line 1\\nline 2\")"), "line 1\nline 2");
+    }
+
+    #[test]
+    fn text_and_numbers_do_not_mix_silently() {
+        assert_eq!(
+            error("\"Total: \" + 200"),
+            "error at 11: '+' can't join text and a number. Turn the number into text first, like: \"Total: \" + text(200)"
+        );
+        assert_eq!(
+            error("\"a\" * 2"),
+            "error at 5: '*' needs numbers, but got text"
+        );
+        assert_eq!(
+            error("\"a\" < \"b\""),
+            "error at 5: '<' needs numbers, but got text"
+        );
+        assert_eq!(
+            error("\"5\" == 5"),
+            "error at 5: can't compare text with a number"
+        );
+        assert_eq!(
+            error("if \"yes\" {\n}"),
+            "error at 4: 'if' needs true or false, but got text (yes)"
+        );
+    }
+
+    #[test]
+    fn text_function() {
+        assert_eq!(calc("\"Total: \" + text(200)"), "Total: 200");
+        assert_eq!(calc("text(0.1 + 0.2)"), "0.3");
+        assert_eq!(calc("text(1 / 3)"), "0.333333333333333333333333333333…");
+        assert_eq!(calc("text(3 > 2)"), "true");
+        assert_eq!(calc("text(\"hi\")"), "hi");
+    }
+
+    #[test]
+    fn len_counts_letters() {
+        assert_eq!(calc("len(\"Tisa\")"), "4");
+        assert_eq!(calc("len(\"\")"), "0");
+        assert_eq!(calc("len(\"ঢাকা\")"), "4"); // letters, not bytes
+        assert_eq!(
+            error("len(5)"),
+            "error at 5: 'len' needs text, but got a number"
+        );
+        assert_eq!(
+            error("len(\"a\", \"b\")"),
+            "error at 1: 'len' needs 1 value, but got 2"
+        );
+    }
+
+    #[test]
+    fn text_equality() {
+        assert_eq!(calc("\"Tisa\" == \"Tisa\""), "true");
+        assert_eq!(calc("\"Tisa\" != \"tisa\""), "true");
+    }
+
+    #[test]
+    fn built_in_names_are_taken() {
+        assert_eq!(error("let text = 1"), "error at 5: 'text' already exists");
+        assert_eq!(error("fn len(x) {\n}"), "error at 4: 'len' already exists");
+        assert_eq!(
+            error("print(lne(\"a\"))"),
+            "error at 7: 'lne' doesn't exist. Did you mean 'len'?"
+        );
+        assert!(error("print(len)").contains("is a function"));
+    }
+
+    #[test]
+    fn text_in_functions_and_loops() {
+        let code = "\
+fn greet(name) {
+    return \"Hello, \" + name + \"!\"
+}
+for i in 1..2 {
+    print(greet(\"student \" + text(i)))
+}";
+        assert_eq!(
+            run(code).unwrap(),
+            vec!["Hello, student 1!", "Hello, student 2!"]
+        );
     }
 }

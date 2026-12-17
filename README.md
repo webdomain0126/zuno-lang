@@ -2,8 +2,8 @@
 
 **Zuno** is a small, friendly programming language, written in Rust by Tisa Akhter.
 
-> Status: early. **V1** (exact numbers), **V2** (variables and files) and **V3** (`if`,
-> loops, functions) are done; text and the **v0.1** release are next.
+> Status: early. **V1** (exact numbers), **V2** (variables and files), **V3** (`if`,
+> loops, functions) and text are done; the **v0.1** release is next.
 
 The goal: code that reads easily like **Python**, with optional types like **TypeScript**,
 safety like **Rust**, and simple concurrency like **Go**. Zuno runs Zuno code (`.zn` files);
@@ -64,6 +64,9 @@ zuno> exit
 | `total = total + 120` | change a `var` |
 | `print(total)` | show a value |
 | `+ - * /` and `( )` | calculate, in the usual math order |
+| `"Hello"` | text, in double quotes (`\n` = new line, `\"` = a quote) |
+| `"Hello, " + name` | join two texts |
+| `text(200)`, `len("Tisa")` | turn a value into text; count the letters in a text |
 | `true`, `false` | yes and no |
 | `== != < <= > >=` | compare two values |
 | `and`, `or`, `not` | combine true/false |
@@ -84,6 +87,7 @@ and `price` are different names.
 - variables made inside `{ }` disappear when the block ends
 - a function only sees its own parameters and variables: what it needs, you give it
 - parameters and `for` counters are fixed, like `let`
+- text and numbers don't mix by accident: `"Total: " + 200` is a mistake; write `"Total: " + text(200)`
 
 ## Friendly errors
 
@@ -127,7 +131,8 @@ Why Zuno looks the way it does: see [DESIGN.md](DESIGN.md).
 - [x] **V1** calculator: exact numbers, `+ - * /`, brackets, clear errors
 - [x] **V2** variables (`let` / `var`), `print`, comments, running `.zn` files
 - [x] **V3** `true`/`false`, comparisons, `and`/`or`/`not`, `if`/`else`, `while`, `for`, functions
-- [ ] Text, lists, and better error messages
+- [x] Text: `"Hello"`, joining with `+`, `text()` and `len()`
+- [ ] Lists
 - [ ] **v0.1** release
 - [ ] Later: optional types, a faster VM, concurrency
 

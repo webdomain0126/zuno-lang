@@ -1,0 +1,17 @@
+// hello.zn: text in Zuno
+// Run it with: zuno run examples/hello.zn
+
+let name = "Tisa"
+print("Hello, " + name + "!")             // Hello, Tisa!
+
+// Text and numbers don't mix by accident: turn numbers into text first.
+let total = 0.1 + 0.2
+print("Total: " + text(total))            // Total: 0.3
+
+print("Your name has " + text(len(name)) + " letters")
+
+fn receipt(item, price) {
+    return item + ": " + text(price) + " Tk"
+}
+print(receipt("Book", 120))               // Book: 120 Tk
+print("Line one\nLine two")

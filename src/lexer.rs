@@ -17,6 +17,10 @@ pub enum TokenKind {
     Number(Number),
     /// A name like `price` or `total_2`.
     Name(String),
+    /// Text in double quotes, like `"Hello"`. Holds the text without
+    /// the quotes, with `\n`, `\t`, `\"` and `\\` already turned into the
+    /// characters they stand for.
+    Text(String),
     /// The word `let`: creates a variable that never changes.
     Let,
     /// The word `var`: creates a variable that can change.
@@ -97,6 +101,7 @@ impl fmt::Display for TokenKind {
         match self {
             TokenKind::Number(n) => write!(f, "{}", number::format(n)),
             TokenKind::Name(name) => write!(f, "{name}"),
+            TokenKind::Text(text) => write!(f, "{}", quoted(text)),
             TokenKind::Let => write!(f, "let"),
             TokenKind::Var => write!(f, "var"),
             TokenKind::Print => write!(f, "print"),
@@ -179,6 +184,54 @@ pub fn tokenize(text: &str) -> Result<Vec<Token>, ZunoError> {
             while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
                 i += 1;
             }
+            continue;
+        }
+
+        // Text: `"Hello"`. It must end on the same line.
+        if c == '"' {
+            let mut text = String::new();
+            i += 1;
+            loop {
+                match chars.get(i) {
+                    None | Some('\n') | Some('\r') => {
+                        return Err(ZunoError::new(
+                            pos,
+                            "this text is never closed: add a \" at its end",
+                        ));
+                    }
+                    Some('"') => {
+                        i += 1;
+                        break;
+                    }
+                    Some('\\') => {
+                        let escaped = match chars.get(i + 1) {
+                            Some('n') => '\n',
+                            Some('t') => '\t',
+                            Some('"') => '"',
+                            Some('\\') => '\\',
+                            other => {
+                                let what = other.map_or(String::new(), |c| c.to_string());
+                                return Err(ZunoError::new(
+                                    Pos::new(line, i - line_start + 1),
+                                    format!(
+                                        "unknown escape '\\{what}': use \\n (new line), \\t (tab), \\\" or \\\\"
+                                    ),
+                                ));
+                            }
+                        };
+                        text.push(escaped);
+                        i += 2;
+                    }
+                    Some(&other) => {
+                        text.push(other);
+                        i += 1;
+                    }
+                }
+            }
+            tokens.push(Token {
+                kind: TokenKind::Text(text),
+                pos,
+            });
             continue;
         }
 
@@ -311,6 +364,23 @@ pub fn tokenize(text: &str) -> Result<Vec<Token>, ZunoError> {
     }
 
     Ok(tokens)
+}
+
+/// Shows text the way it is written in code: in quotes, with `\n`, `\t`,
+/// `\"` and `\\` written back as escapes.
+pub fn quoted(text: &str) -> String {
+    let mut out = String::from('"');
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Letters, digits and `_` can appear inside a name.
@@ -543,5 +613,62 @@ mod tests {
         assert_eq!(error("!done").message, "use 'not' instead of '!'");
         // A single `&` is still just an unknown character.
         assert_eq!(error("2 & 3").message, "unexpected character '&'");
+    }
+
+    // ---- text ----
+
+    fn text(t: &str) -> TokenKind {
+        Text(t.to_string())
+    }
+
+    #[test]
+    fn text_in_quotes() {
+        assert_eq!(kinds(r#""Hello""#), vec![text("Hello")]);
+        assert_eq!(kinds(r#""""#), vec![text("")]);
+        assert_eq!(
+            kinds(r#"print("Hi, " + name)"#),
+            vec![
+                Print,
+                LeftParen,
+                text("Hi, "),
+                Plus,
+                name("name"),
+                RightParen
+            ]
+        );
+        // Spaces, symbols and keywords inside text are just text.
+        assert_eq!(kinds(r#""let x = 1 // no""#), vec![text("let x = 1 // no")]);
+        assert_eq!(kinds(r#""Tisa ☁️""#), vec![text("Tisa ☁️")]);
+    }
+
+    #[test]
+    fn escapes() {
+        assert_eq!(kinds(r#""a\nb""#), vec![text("a\nb")]);
+        assert_eq!(kinds(r#""a\tb""#), vec![text("a\tb")]);
+        assert_eq!(kinds(r#""say \"hi\"""#), vec![text("say \"hi\"")]);
+        assert_eq!(kinds(r#""back\\slash""#), vec![text("back\\slash")]);
+        let e = error(r#""a\qb""#);
+        assert_eq!(e.pos.col, 3);
+        assert!(e.message.starts_with("unknown escape '\\q'"));
+    }
+
+    #[test]
+    fn text_must_be_closed_on_the_same_line() {
+        let e = error("let a = \"Hello");
+        assert_eq!(e.pos.col, 9);
+        assert_eq!(e.message, "this text is never closed: add a \" at its end");
+        assert!(error("\"Hello\nworld\"").message.contains("never closed"));
+    }
+
+    #[test]
+    fn text_is_shown_back_in_quotes() {
+        let shown = tokenize(r#""say \"hi\"\n""#).unwrap()[0].kind.to_string();
+        assert_eq!(shown, r#""say \"hi\"\n""#);
+    }
+
+    #[test]
+    fn columns_after_text_count_letters() {
+        let tokens = tokenize("\"é\" + 1").unwrap();
+        assert_eq!(tokens[1].pos.col, 5);
     }
 }

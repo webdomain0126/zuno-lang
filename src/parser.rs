@@ -34,7 +34,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::error::{Pos, ZunoError};
-use crate::lexer::{KEYWORDS, Token, TokenKind};
+use crate::lexer::{KEYWORDS, Token, TokenKind, quoted};
 use crate::number::{self, Number};
 
 /// Calculations and comparisons between two values.
@@ -94,6 +94,8 @@ pub enum Expr {
     Number { value: Number, pos: Pos },
     /// `true` or `false`
     Bool { value: bool, pos: Pos },
+    /// Text: `"Hello"`
+    Text { value: String, pos: Pos },
     /// The value stored in a variable: `price`
     Variable { name: String, pos: Pos },
     /// A minus in front of something: `-5`, `-(1 + 2)`
@@ -129,6 +131,7 @@ impl Expr {
         match self {
             Expr::Number { pos, .. }
             | Expr::Bool { pos, .. }
+            | Expr::Text { pos, .. }
             | Expr::Variable { pos, .. }
             | Expr::Negate { pos, .. }
             | Expr::Not { pos, .. }
@@ -145,6 +148,7 @@ impl fmt::Display for Expr {
         match self {
             Expr::Number { value, .. } => write!(f, "{}", number::format(value)),
             Expr::Bool { value, .. } => write!(f, "{value}"),
+            Expr::Text { value, .. } => write!(f, "{}", quoted(value)),
             Expr::Variable { name, .. } => write!(f, "{name}"),
             Expr::Negate { inner, .. } => write!(f, "(-{inner})"),
             Expr::Not { inner, .. } => write!(f, "(not {inner})"),
@@ -940,6 +944,13 @@ impl Parser<'_> {
                     pos: token.pos,
                 })
             }
+            TokenKind::Text(value) => {
+                self.advance();
+                Ok(Expr::Text {
+                    value,
+                    pos: token.pos,
+                })
+            }
             TokenKind::True | TokenKind::False => {
                 self.advance();
                 Ok(Expr::Bool {
@@ -1364,5 +1375,15 @@ mod tests {
         );
         let ok = vec!["1"; 5000].join("+"); // 9,999 tokens
         assert!(parse(&tokenize(&ok).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn text_values() {
+        assert_eq!(show("let name = \"Tisa\""), "let name = \"Tisa\"");
+        assert_eq!(
+            show("print(\"Hello, \" + name)"),
+            "print((\"Hello, \" + name))"
+        );
+        assert_eq!(show("len(\"abc\") == 3"), "(len(\"abc\") == 3)");
     }
 }
