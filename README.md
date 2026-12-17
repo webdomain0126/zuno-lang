@@ -2,8 +2,8 @@
 
 **Zuno** is a small, friendly programming language, written in Rust by Tisa Akhter.
 
-> Status: early. **V1** (exact numbers), **V2** (variables and files), **V3** (`if`,
-> loops, functions) and text are done; the **v0.1** release is next.
+> Status: **v0.1.0**, the first release. Zuno is young: it is great for learning and small
+> scripts, and it will grow a version at a time. See [CHANGELOG.md](CHANGELOG.md).
 
 The goal: code that reads easily like **Python**, with optional types like **TypeScript**,
 safety like **Rust**, and simple concurrency like **Go**. Zuno runs Zuno code (`.zn` files);
@@ -32,7 +32,29 @@ print(total)                                   // 303
 print((total - discount(total)) * (1 + tax))   // 313.95
 ```
 
-## Try it
+## Install
+
+**Download (no Rust needed):** open the
+[latest release](https://github.com/webdomain0126/zuno-lang/releases/latest), download the
+file for your computer, and unzip it:
+
+| Computer | File |
+|---|---|
+| Windows | `zuno-…-x86_64-pc-windows-msvc.zip` |
+| Linux | `zuno-…-x86_64-unknown-linux-gnu.tar.gz` |
+| Mac (M1 and newer) | `zuno-…-aarch64-apple-darwin.tar.gz` |
+| Mac (Intel) | `zuno-…-x86_64-apple-darwin.tar.gz` |
+
+Then, in that folder:
+
+```
+zuno run examples/hello.zn        (Windows: zuno.exe run examples\hello.zn)
+```
+
+On a Mac, the first run may say the developer can't be verified, because Zuno isn't signed by
+Apple yet. Right-click `zuno` → Open once, or run `xattr -d com.apple.quarantine zuno`.
+
+## Try it from the source code
 
 You need [Rust](https://www.rust-lang.org/tools/install).
 
@@ -132,8 +154,8 @@ Why Zuno looks the way it does: see [DESIGN.md](DESIGN.md).
 - [x] **V2** variables (`let` / `var`), `print`, comments, running `.zn` files
 - [x] **V3** `true`/`false`, comparisons, `and`/`or`/`not`, `if`/`else`, `while`, `for`, functions
 - [x] Text: `"Hello"`, joining with `+`, `text()` and `len()`
-- [ ] Lists
-- [ ] **v0.1** release
+- [x] **v0.1** release: downloads for Windows, Linux and macOS
+- [ ] **v0.2**: lists, reading files, better errors
 - [ ] Later: optional types, a faster VM, concurrency
 
 ## License

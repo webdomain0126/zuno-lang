@@ -1,0 +1,66 @@
+name: Release
+
+# Runs when a version tag like v0.1.0 is pushed. It builds Zuno for Windows,
+# Linux and macOS and attaches the downloads to the GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin # Apple silicon (M1 and newer)
+            archive: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin # older Intel Macs
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    env:
+      NAME: zuno-${{ github.ref_name }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory $env:NAME | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/zuno.exe, README.md, LICENSE, CHANGELOG.md $env:NAME
+          Copy-Item -Recurse examples $env:NAME
+          Compress-Archive -Path $env:NAME -DestinationPath "$env:NAME.zip"
+
+      - name: Package (Linux and macOS)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir "$NAME"
+          cp target/${{ matrix.target }}/release/zuno README.md LICENSE CHANGELOG.md "$NAME"/
+          cp -r examples "$NAME"/
+          tar czf "$NAME.tar.gz" "$NAME"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Zuno ${{ github.ref_name }}
+          files: ${{ env.NAME }}.${{ matrix.archive }}
+          body: |
+            Zuno ${{ github.ref_name }}: see CHANGELOG.md for what's new.
+
+            Download the file for your computer below, unzip it, and run:
+            `zuno run examples/hello.zn` (Windows: `zuno.exe run examples\hello.zn`).

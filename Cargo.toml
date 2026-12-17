@@ -2,10 +2,13 @@
 name = "zuno"
 version = "0.1.0"
 edition = "2024"
-description = "Zuno: a small, friendly programming language (early work in progress)"
+description = "Zuno: a small, friendly programming language with exact numbers and clear error messages"
 license = "MIT"
 repository = "https://github.com/webdomain0126/zuno-lang"
 authors = ["Tisa Akhter"]
+readme = "README.md"
+keywords = ["programming-language", "interpreter", "language", "exact-numbers", "scripting"]
+categories = ["compilers", "command-line-utilities"]
 
 [dependencies]
 num-bigint = "0.4"
