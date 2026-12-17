@@ -15,13 +15,18 @@ mod parser;
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 
-use interpreter::{Interpreter, Output};
+use interpreter::Interpreter;
+use lexer::TokenKind;
+use parser::Stmt;
 
 /// Stack memory for running Zuno. Trees are walked by functions that call
-/// themselves, and each level needs a little stack. Windows gives a
-/// program only 1 MB, which a long line could use up, so Zuno runs on its
-/// own thread with plenty of room (like Rust's own compiler).
-const STACK_SIZE: usize = 64 * 1024 * 1024;
+/// themselves, and each level needs some stack: under 1 KB in a release
+/// build, but up to about 12 KB in a debug build (`cargo run`). Windows
+/// gives a program only 1 MB, so Zuno runs on its own thread with a big
+/// reservation (like Rust's own compiler). This is address space, not
+/// memory: real memory is only used as deep as a program actually goes.
+/// The limits in `parser.rs` and `interpreter.rs` keep every program inside it.
+const STACK_SIZE: usize = 512 * 1024 * 1024;
 
 const USAGE: &str = "\
 Zuno, a small friendly programming language
@@ -112,16 +117,21 @@ fn run_file(path: &str) -> ExitCode {
 }
 
 /// Runs the code of a file, sending each printed line to `show` as soon as
-/// it is printed.
+/// it is printed. All functions are created first, so a function can be
+/// used above the place where it is written.
 fn run_source(source: &str, show: &mut dyn FnMut(&str)) -> Result<(), error::ZunoError> {
     let tokens = lexer::tokenize(source)?;
     let program = parser::parse(&tokens)?;
     let mut interpreter = Interpreter::new();
     for stmt in &program {
-        match interpreter.execute(stmt)? {
-            Output::Printed(text) => show(&text),
+        if let Stmt::Fn(function) = stmt {
+            interpreter.define(function)?;
+        }
+    }
+    for stmt in &program {
+        if !matches!(stmt, Stmt::Fn(_)) {
             // A plain value in a file is calculated but not shown.
-            Output::Value(_) | Output::Nothing => {}
+            interpreter.execute(stmt, show)?;
         }
     }
     Ok(())
@@ -140,29 +150,39 @@ enum Reply {
     Quit,
 }
 
-/// Decides what to do with one line. The interpreter remembers variables
-/// from earlier lines. Kept separate from the keyboard and screen so it is
-/// easy to test.
-fn respond(interpreter: &mut Interpreter, line: &str) -> Reply {
+/// Decides what to do with what the user typed (one line, or several when
+/// a block `{ }` spans lines). The interpreter remembers variables and
+/// functions from earlier input. Kept separate from the keyboard and screen
+/// so it is easy to test.
+fn respond(interpreter: &mut Interpreter, input: &str) -> Reply {
     // Only the newline at the end is removed: spaces at the start stay,
     // so error positions match what the user sees on the screen.
-    let line = line.trim_end_matches(['\n', '\r']);
-    match line.trim() {
+    let input = input.trim_end_matches(['\n', '\r']);
+    match input.trim() {
         "" => return Reply::Nothing,
         "exit" | "quit" => return Reply::Quit,
         _ => {}
     }
-    let program = match lexer::tokenize(line).and_then(|tokens| parser::parse(&tokens)) {
+    // One line: `error at 7: ...`. Several lines: with the line number.
+    let several_lines = input.contains('\n');
+    let describe = |error: error::ZunoError| {
+        if several_lines {
+            error.to_string()
+        } else {
+            error.short()
+        }
+    };
+    let program = match lexer::tokenize(input).and_then(|tokens| parser::parse(&tokens)) {
         Ok(program) => program,
-        Err(error) => return Reply::Say(vec![error.short()]),
+        Err(error) => return Reply::Say(vec![describe(error)]),
     };
     let mut shown = Vec::new();
     for stmt in &program {
-        match interpreter.execute(stmt) {
-            Ok(Output::Printed(text) | Output::Value(text)) => shown.push(text),
-            Ok(Output::Nothing) => {}
+        match interpreter.execute(stmt, &mut |line| shown.push(line.to_string())) {
+            Ok(Some(value)) => shown.push(value.show()),
+            Ok(None) => {}
             Err(error) => {
-                shown.push(error.short());
+                shown.push(describe(error));
                 break;
             }
         }
@@ -174,6 +194,23 @@ fn respond(interpreter: &mut Interpreter, line: &str) -> Reply {
     }
 }
 
+/// Is a block still open (more `{` than `}`)? Then the prompt waits for
+/// more lines before running anything.
+fn needs_more(input: &str) -> bool {
+    let Ok(tokens) = lexer::tokenize(input) else {
+        return false; // a mistake: show it now
+    };
+    let open = tokens
+        .iter()
+        .filter(|t| t.kind == TokenKind::LeftBrace)
+        .count();
+    let close = tokens
+        .iter()
+        .filter(|t| t.kind == TokenKind::RightBrace)
+        .count();
+    open > close
+}
+
 /// The `zuno>` prompt: reads one line at a time until `exit`.
 fn prompt() {
     println!(
@@ -183,10 +220,18 @@ fn prompt() {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut line = String::new();
+    let mut waiting = String::new(); // lines of a block that is still open
     let mut interpreter = Interpreter::new();
 
     loop {
-        print!("zuno> ");
+        print!(
+            "{}",
+            if waiting.is_empty() {
+                "zuno> "
+            } else {
+                "  ... "
+            }
+        );
         io::stdout().flush().expect("could not write to the screen");
 
         line.clear();
@@ -203,7 +248,13 @@ fn prompt() {
             }
         }
 
-        match respond(&mut interpreter, &line) {
+        waiting.push_str(&line);
+        if needs_more(&waiting) {
+            continue;
+        }
+        let typed = std::mem::take(&mut waiting);
+
+        match respond(&mut interpreter, &typed) {
             Reply::Say(lines) => {
                 for text in lines {
                     println!("{text}");
@@ -370,5 +421,67 @@ print(total * (1 + tax))  // 230
     fn an_empty_file_does_nothing() {
         assert_eq!(run(""), (vec![], None));
         assert_eq!(run("// just a comment\n\n"), (vec![], None));
+    }
+
+    // ---- V3 ----
+
+    #[test]
+    fn the_prompt_runs_blocks_typed_over_several_lines() {
+        let mut z = Interpreter::new();
+        assert!(needs_more("if true {\n"));
+        assert!(needs_more("fn f(x) {\n  if x > 1 {\n"));
+        assert!(!needs_more("if true {\n  print(1)\n}\n"));
+        assert!(!needs_more("print(1)"));
+        assert_eq!(
+            respond(&mut z, "for i in 1..3 {\n  print(i)\n}\n"),
+            Reply::Say(vec!["1".into(), "2".into(), "3".into()])
+        );
+    }
+
+    #[test]
+    fn the_prompt_remembers_functions() {
+        let mut z = Interpreter::new();
+        assert_eq!(
+            respond(&mut z, "fn double(x) {\n  return x * 2\n}\n"),
+            Reply::Nothing
+        );
+        assert_eq!(respond(&mut z, "double(21)"), say("42"));
+        assert_eq!(respond(&mut z, "double(2) > 3"), say("true"));
+    }
+
+    #[test]
+    fn errors_in_several_lines_show_the_line() {
+        let mut z = Interpreter::new();
+        assert_eq!(
+            respond(&mut z, "if true {\n  print(1 / 0)\n}\n"),
+            Reply::Say(vec!["error at line 2, col 11: division by zero".into()])
+        );
+    }
+
+    #[test]
+    fn a_whole_v3_program() {
+        let source = "\
+// grades.zn
+fn grade(mark) {
+    if mark >= 80 {
+        return 4
+    } else if mark >= 60 {
+        return 3
+    } else {
+        return 0
+    }
+}
+
+var passed = 0
+for student in 1..4 {
+    let mark = student * 25
+    if grade(mark) > 0 and mark != 100 {
+        passed = passed + 1
+    }
+}
+print(passed)
+";
+        // Marks 25, 50, 75, 100: only 75 has grade > 0 and is not 100.
+        assert_eq!(run(source), (vec!["1".to_string()], None));
     }
 }

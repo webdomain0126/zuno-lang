@@ -1,0 +1,16 @@
+// discount.zn: if / else if / else, and a function
+// Run it with: zuno run examples/discount.zn
+
+fn discount(total) {
+    if total > 1000 {
+        return 100
+    } else if total > 500 {
+        return 50
+    } else {
+        return 0
+    }
+}
+
+let bill = 1200
+print(discount(bill))           // 100
+print(bill - discount(bill))    // 1100

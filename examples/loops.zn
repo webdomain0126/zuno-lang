@@ -1,0 +1,16 @@
+// loops.zn: for and while
+// Run it with: zuno run examples/loops.zn
+
+// Add up 1 to 100 with for (both ends included)
+var sum = 0
+for i in 1..100 {
+    sum = sum + i
+}
+print(sum)            // 5050
+
+// Count down with while
+var n = 3
+while n > 0 {
+    print(n)          // 3, 2, 1
+    n = n - 1
+}

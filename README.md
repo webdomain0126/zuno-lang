@@ -2,8 +2,8 @@
 
 **Zuno** is a small, friendly programming language, written in Rust by Tisa Akhter.
 
-> Status: early. **V1** (a calculator with exact numbers) and **V2** (variables, `print`
-> and running `.zn` files) are done; **V3** (`if`, loops, functions) is next.
+> Status: early. **V1** (exact numbers), **V2** (variables and files) and **V3** (`if`,
+> loops, functions) are done; text and the **v0.1** release are next.
 
 The goal: code that reads easily like **Python**, with optional types like **TypeScript**,
 safety like **Rust**, and simple concurrency like **Go**. Zuno runs Zuno code (`.zn` files);
@@ -16,11 +16,20 @@ it borrows *ideas* from those languages, not their code.
 let tax = 0.15        // fixed: made with let
 var total = 0         // can change: made with var
 
-total = total + 120
-total = total + 80
+for price in 100..102 {
+    total = total + price
+}
 
-print(total)              // 200
-print(total * (1 + tax))  // 230
+fn discount(amount) {
+    if amount > 300 and amount < 1000 {
+        return 30
+    } else {
+        return 0
+    }
+}
+
+print(total)                                   // 303
+print((total - discount(total)) * (1 + tax))   // 313.95
 ```
 
 ## Try it
@@ -55,10 +64,26 @@ zuno> exit
 | `total = total + 120` | change a `var` |
 | `print(total)` | show a value |
 | `+ - * /` and `( )` | calculate, in the usual math order |
+| `true`, `false` | yes and no |
+| `== != < <= > >=` | compare two values |
+| `and`, `or`, `not` | combine true/false |
+| `if total > 100 { ... } else if ... { ... } else { ... }` | choose |
+| `while n > 0 { ... }` | repeat while something is true |
+| `for i in 1..5 { ... }` | count from 1 to 5 (both included) |
+| `fn tax(price) { return price * 0.15 }` | create a function |
+| `tax(200)` | call a function |
 | `// a note` | a comment: Zuno ignores it |
 
-One instruction per line, with no `;`. Names use letters, digits and `_`, start with a letter
-or `_`, and `Price` and `price` are different names.
+One instruction per line, with no `;`. Blocks use `{ }`, and `else` goes on the same line as
+the `}` before it. Names use letters, digits and `_`, start with a letter or `_`, and `Price`
+and `price` are different names.
+
+**Rules that keep programs safe:**
+
+- `if` and `while` only accept `true` or `false` (`if 5 { }` is a mistake)
+- variables made inside `{ }` disappear when the block ends
+- a function only sees its own parameters and variables: what it needs, you give it
+- parameters and `for` counters are fixed, like `let`
 
 ## Friendly errors
 
@@ -71,8 +96,9 @@ error at line 5, col 7: 'prise' doesn't exist. Did you mean 'price'?
 ```
 
 Other examples: `'tax' is fixed (made with let). Use var if it should change.`,
-`'price' already exists`, `division by zero`. Mistakes in how the code is written are found
-before anything runs.
+`'price' already exists`, `division by zero`, `'if' needs true or false, but got a number (5)`,
+`'add' needs 2 values (a, b), but got 1`, and `use 'and' instead of '&&'` for people coming from
+other languages. Mistakes in how the code is written are found before anything runs.
 
 ## Exact numbers
 
@@ -100,7 +126,7 @@ Why Zuno looks the way it does: see [DESIGN.md](DESIGN.md).
 
 - [x] **V1** calculator: exact numbers, `+ - * /`, brackets, clear errors
 - [x] **V2** variables (`let` / `var`), `print`, comments, running `.zn` files
-- [ ] **V3** `if`, loops, functions
+- [x] **V3** `true`/`false`, comparisons, `and`/`or`/`not`, `if`/`else`, `while`, `for`, functions
 - [ ] Text, lists, and better error messages
 - [ ] **v0.1** release
 - [ ] Later: optional types, a faster VM, concurrency

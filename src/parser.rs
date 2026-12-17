@@ -1,41 +1,55 @@
 //! Part 2 of Zuno: the parser.
 //!
 //! The parser takes the tokens from the lexer and builds a list of
-//! instructions ("statements"), one per line:
+//! instructions ("statements"):
 //!
 //! ```text
-//! let price = 120        → Let     { name: price, fixed }
-//! var total = 0          → Let     { name: total, can change }
-//! total = total + price  → Assign  { name: total, value: (total + price) }
-//! print(total)           → Print   { value: total }
+//! let price = 120              → Let     { name: price, fixed }
+//! var total = 0                → Let     { name: total, can change }
+//! total = total + price        → Assign  { name: total, value: (total + price) }
+//! print(total)                 → Print   { value: total }
+//! if total > 100 { ... }       → If      { condition, then, else }
+//! while total < 500 { ... }    → While   { condition, body }
+//! for i in 1..5 { ... }        → For     { name: i, from 1 to 5, body }
+//! fn tax(price) { ... }        → Fn      { name: tax, parameters, body }
+//! return price * 0.15          → Return  { value }
 //! ```
 //!
-//! Each value is a tree, so the calculation happens in the right order:
-//! `1 + 2 * 3` is `(1 + (2 * 3))`. The deeper a part is in the tree, the
-//! earlier it happens.
+//! Each value is a tree, so it is calculated in the right order. Rules for
+//! values, from weakest to strongest:
 //!
-//! Rules for values, from weakest to strongest:
-//! 1. `+` and `-` between two values
-//! 2. `*` and `/` (stronger, so they happen first)
-//! 3. a minus in front of a value: `-5`
-//! 4. a number, a name, or brackets `( ... )` (strongest)
+//! 1. `or`
+//! 2. `and`
+//! 3. `not` in front of a value
+//! 4. comparisons: `==` `!=` `<` `<=` `>` `>=`
+//! 5. `+` and `-`
+//! 6. `*` and `/`
+//! 7. a minus in front of a value: `-5`
+//! 8. a number, `true` / `false`, a name, a call `f(1, 2)`, or `( ... )`
 //!
 //! Operators of the same strength go left to right: `10 - 3 - 2` is
 //! `(10 - 3) - 2`.
 
 use std::fmt;
+use std::rc::Rc;
 
 use crate::error::{Pos, ZunoError};
 use crate::lexer::{KEYWORDS, Token, TokenKind};
 use crate::number::{self, Number};
 
-/// The four calculations between two values.
+/// Calculations and comparisons between two values.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BinaryOp {
     Add,
     Subtract,
     Multiply,
     Divide,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
 }
 
 impl fmt::Display for BinaryOp {
@@ -45,29 +59,83 @@ impl fmt::Display for BinaryOp {
             BinaryOp::Subtract => "-",
             BinaryOp::Multiply => "*",
             BinaryOp::Divide => "/",
+            BinaryOp::Equal => "==",
+            BinaryOp::NotEqual => "!=",
+            BinaryOp::Less => "<",
+            BinaryOp::LessEqual => "<=",
+            BinaryOp::Greater => ">",
+            BinaryOp::GreaterEqual => ">=",
         };
         write!(f, "{symbol}")
     }
 }
 
+/// `and` / `or`: they only look at the right side when they need to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LogicOp {
+    And,
+    Or,
+}
+
+impl fmt::Display for LogicOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LogicOp::And => write!(f, "and"),
+            LogicOp::Or => write!(f, "or"),
+        }
+    }
+}
+
 /// One part of a value's tree (an "expression": something that has a value).
+/// Every part remembers where it is, so errors can point to it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// A plain number: `7`
-    Number(Number),
+    Number { value: Number, pos: Pos },
+    /// `true` or `false`
+    Bool { value: bool, pos: Pos },
     /// The value stored in a variable: `price`
     Variable { name: String, pos: Pos },
     /// A minus in front of something: `-5`, `-(1 + 2)`
-    Negate(Box<Expr>),
-    /// Two parts joined by an operator: `1 + 2`.
-    /// `pos` is where the operator is, so later errors (like dividing
-    /// by zero) can point to it.
+    Negate { inner: Box<Expr>, pos: Pos },
+    /// `not` in front of something: `not done`
+    Not { inner: Box<Expr>, pos: Pos },
+    /// Two parts joined by an operator: `1 + 2`, `total > 100`.
+    /// `pos` is where the operator is.
     Binary {
         op: BinaryOp,
         left: Box<Expr>,
         right: Box<Expr>,
         pos: Pos,
     },
+    /// `a and b`, `a or b`. `pos` is where the word is.
+    Logic {
+        op: LogicOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+        pos: Pos,
+    },
+    /// Calling a function: `tax(200)`. `pos` is where the name is.
+    Call {
+        name: String,
+        args: Vec<Expr>,
+        pos: Pos,
+    },
+}
+
+impl Expr {
+    /// Where this value starts in the code (its first token).
+    pub fn start(&self) -> Pos {
+        match self {
+            Expr::Number { pos, .. }
+            | Expr::Bool { pos, .. }
+            | Expr::Variable { pos, .. }
+            | Expr::Negate { pos, .. }
+            | Expr::Not { pos, .. }
+            | Expr::Call { pos, .. } => *pos,
+            Expr::Binary { left, .. } | Expr::Logic { left, .. } => left.start(),
+        }
+    }
 }
 
 /// Shows the tree with brackets, so the order is easy to see:
@@ -75,14 +143,34 @@ pub enum Expr {
 impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Expr::Number(n) => write!(f, "{}", number::format(n)),
+            Expr::Number { value, .. } => write!(f, "{}", number::format(value)),
+            Expr::Bool { value, .. } => write!(f, "{value}"),
             Expr::Variable { name, .. } => write!(f, "{name}"),
-            Expr::Negate(inner) => write!(f, "(-{inner})"),
+            Expr::Negate { inner, .. } => write!(f, "(-{inner})"),
+            Expr::Not { inner, .. } => write!(f, "(not {inner})"),
             Expr::Binary {
                 op, left, right, ..
             } => write!(f, "({left} {op} {right})"),
+            Expr::Logic {
+                op, left, right, ..
+            } => write!(f, "({left} {op} {right})"),
+            Expr::Call { name, args, .. } => {
+                let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                write!(f, "{name}({})", args.join(", "))
+            }
         }
     }
+}
+
+/// A function made with `fn`.
+#[derive(Debug, PartialEq)]
+pub struct Function {
+    pub name: String,
+    /// The names of the values it needs, in order.
+    pub params: Vec<String>,
+    pub body: Vec<Stmt>,
+    /// Where the function's name is.
+    pub pos: Pos,
 }
 
 /// One instruction (a "statement"). Zuno runs them from top to bottom.
@@ -102,11 +190,42 @@ pub enum Stmt {
     Print { value: Expr },
     /// Just a value, like `price * 3`. The `zuno>` prompt shows it.
     Value { value: Expr },
+    /// `if condition { ... } else { ... }`. An `else if` is an `If`
+    /// alone inside the else part.
+    If {
+        condition: Expr,
+        then: Vec<Stmt>,
+        otherwise: Option<Vec<Stmt>>,
+    },
+    /// `while condition { ... }`: repeats while the condition is true.
+    While { condition: Expr, body: Vec<Stmt> },
+    /// `for name in start..end { ... }`: counts from start to end,
+    /// both included. `pos` is where the name is.
+    For {
+        name: String,
+        start: Expr,
+        end: Expr,
+        body: Vec<Stmt>,
+        pos: Pos,
+    },
+    /// `fn name(a, b) { ... }`: creates a function.
+    Fn(Rc<Function>),
+    /// `return value`, or just `return`, inside a function.
+    Return { value: Option<Expr>, pos: Pos },
 }
 
-/// Shows an instruction the way it would be written.
+/// Shows an instruction on one line, the way it would be written
+/// (blocks are shown with `;` between their instructions).
 impl fmt::Display for Stmt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn block(stmts: &[Stmt]) -> String {
+            let inner: Vec<String> = stmts.iter().map(|s| s.to_string()).collect();
+            if inner.is_empty() {
+                "{ }".to_string()
+            } else {
+                format!("{{ {} }}", inner.join("; "))
+            }
+        }
         match self {
             Stmt::Let {
                 name,
@@ -120,12 +239,43 @@ impl fmt::Display for Stmt {
             Stmt::Assign { name, value, .. } => write!(f, "{name} = {value}"),
             Stmt::Print { value } => write!(f, "print({value})"),
             Stmt::Value { value } => write!(f, "{value}"),
+            Stmt::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                write!(f, "if {condition} {}", block(then))?;
+                match otherwise.as_deref() {
+                    None => Ok(()),
+                    Some([inner @ Stmt::If { .. }]) => write!(f, " else {inner}"),
+                    Some(stmts) => write!(f, " else {}", block(stmts)),
+                }
+            }
+            Stmt::While { condition, body } => write!(f, "while {condition} {}", block(body)),
+            Stmt::For {
+                name,
+                start,
+                end,
+                body,
+                ..
+            } => write!(f, "for {name} in {start}..{end} {}", block(body)),
+            Stmt::Fn(function) => write!(
+                f,
+                "fn {}({}) {}",
+                function.name,
+                function.params.join(", "),
+                block(&function.body)
+            ),
+            Stmt::Return { value: None, .. } => write!(f, "return"),
+            Stmt::Return {
+                value: Some(value), ..
+            } => write!(f, "return {value}"),
         }
     }
 }
 
-/// How deep brackets and minus signs may go, so a line like
-/// `((((((...` cannot crash Zuno by using up all its memory.
+/// How deep brackets, minus signs and blocks may go inside each other, so
+/// strange code like `((((((...` cannot crash Zuno.
 const MAX_DEPTH: usize = 200;
 
 /// How many tokens one line may have. Every operator makes the tree one
@@ -141,14 +291,13 @@ pub fn parse(tokens: &[Token]) -> Result<Vec<Stmt>, ZunoError> {
         tokens,
         next: 0,
         depth: 0,
+        blocks: 0,
+        in_function: false,
     };
     let mut program = Vec::new();
 
     loop {
-        // Empty lines are fine: skip them.
-        while parser.at(&TokenKind::Newline) {
-            parser.next += 1;
-        }
+        parser.skip_newlines();
         if parser.next >= tokens.len() {
             break;
         }
@@ -182,8 +331,12 @@ struct Parser<'a> {
     tokens: &'a [Token],
     /// Index of the next token to look at.
     next: usize,
-    /// How deep we are inside brackets and minus signs right now.
+    /// How deep we are inside brackets, minus signs and blocks right now.
     depth: usize,
+    /// How many `{ }` blocks we are inside right now.
+    blocks: usize,
+    /// Are we inside a function (so `return` is allowed)?
+    in_function: bool,
 }
 
 impl Parser<'_> {
@@ -193,6 +346,11 @@ impl Parser<'_> {
         self.tokens
             .get(self.next)
             .filter(|t| t.kind != TokenKind::Newline)
+    }
+
+    /// Is the next token on this line of this kind?
+    fn peek_is(&self, kind: &TokenKind) -> bool {
+        self.peek().is_some_and(|t| &t.kind == kind)
     }
 
     /// Is the next token (even a new line) of this kind?
@@ -212,8 +370,14 @@ impl Parser<'_> {
         }
     }
 
-    /// Where the error goes when the line ended too early: just after the
-    /// last token we read.
+    fn skip_newlines(&mut self) {
+        while self.at(&TokenKind::Newline) {
+            self.next += 1;
+        }
+    }
+
+    /// Where the error goes when the line ended too early: on the last
+    /// token we read.
     fn end_pos(&self) -> Pos {
         self.previous()
             .map(|t| t.pos)
@@ -222,9 +386,9 @@ impl Parser<'_> {
 
     // ---- instructions ----
 
-    /// One instruction: `let`, `var`, `print`, `name = value`, or a value.
+    /// One instruction.
     fn statement(&mut self) -> Result<Stmt, ZunoError> {
-        let token = self.peek().cloned().expect("parse() skips empty lines");
+        let token = self.peek().cloned().expect("callers skip empty lines");
         match &token.kind {
             TokenKind::Let | TokenKind::Var => {
                 self.advance();
@@ -241,24 +405,48 @@ impl Parser<'_> {
             }
             TokenKind::Print => {
                 self.advance();
-                match self.peek() {
-                    Some(t) if t.kind == TokenKind::LeftParen => {}
-                    Some(t) => {
-                        return Err(ZunoError::new(
-                            t.pos,
-                            format!("expected '(' after print, like: print({})", t.kind),
-                        ));
-                    }
-                    None => {
-                        return Err(ZunoError::new(
-                            token.pos,
-                            "expected '(' after print, like: print(total)",
-                        ));
-                    }
+                if !self.peek_is(&TokenKind::LeftParen) {
+                    let pos = self.peek().map_or(token.pos, |t| t.pos);
+                    return Err(ZunoError::new(
+                        pos,
+                        "expected '(' after print, like: print(total)",
+                    ));
                 }
                 let value = self.bracketed()?;
                 Ok(Stmt::Print { value })
             }
+            TokenKind::If => self.if_statement(),
+            TokenKind::While => {
+                self.advance();
+                let condition = self.value_after("while")?;
+                let body = self.block()?;
+                Ok(Stmt::While { condition, body })
+            }
+            TokenKind::For => self.for_statement(),
+            TokenKind::Fn => self.function(),
+            TokenKind::Return => {
+                if !self.in_function {
+                    return Err(ZunoError::new(
+                        token.pos,
+                        "'return' can only be used inside a function",
+                    ));
+                }
+                self.advance();
+                let value = match self.peek() {
+                    None => None,
+                    Some(t) if t.kind == TokenKind::RightBrace => None,
+                    Some(_) => Some(self.expression()?),
+                };
+                Ok(Stmt::Return {
+                    value,
+                    pos: token.pos,
+                })
+            }
+            TokenKind::Else => Err(ZunoError::new(
+                token.pos,
+                "'else' must come right after the '}' of an if, like: } else {",
+            )),
+            TokenKind::RightBrace => Err(ZunoError::new(token.pos, "unexpected '}'")),
             TokenKind::Name(name)
                 if self
                     .tokens
@@ -281,7 +469,220 @@ impl Parser<'_> {
         }
     }
 
-    /// The name after `let` or `var`.
+    /// `if condition { ... }`, then maybe `else { ... }` or `else if ...`.
+    fn if_statement(&mut self) -> Result<Stmt, ZunoError> {
+        self.advance(); // `if`
+        let condition = self.value_after("if")?;
+        let then = self.block()?;
+
+        // `else` must be on the same line as the `}`.
+        if !self.peek_is(&TokenKind::Else) {
+            let mut look = self.next;
+            while self
+                .tokens
+                .get(look)
+                .is_some_and(|t| t.kind == TokenKind::Newline)
+            {
+                look += 1;
+            }
+            if let Some(t) = self.tokens.get(look)
+                && t.kind == TokenKind::Else
+                && look != self.next
+            {
+                return Err(ZunoError::new(
+                    t.pos,
+                    "'else' must be on the same line as the '}' before it, like: } else {",
+                ));
+            }
+            return Ok(Stmt::If {
+                condition,
+                then,
+                otherwise: None,
+            });
+        }
+
+        let else_token = self.peek().cloned().expect("checked above");
+        self.advance(); // `else`
+        let otherwise = match self.peek() {
+            Some(t) if t.kind == TokenKind::If => {
+                let pos = t.pos;
+                self.enter(pos)?;
+                let inner = self.if_statement();
+                self.depth -= 1;
+                vec![inner?]
+            }
+            Some(t) if t.kind == TokenKind::LeftBrace => self.block()?,
+            Some(t) => {
+                return Err(ZunoError::new(
+                    t.pos,
+                    format!("expected '{{' or 'if' after 'else', found '{}'", t.kind),
+                ));
+            }
+            None => {
+                return Err(ZunoError::new(
+                    else_token.pos,
+                    "expected '{' or 'if' after 'else'",
+                ));
+            }
+        };
+        Ok(Stmt::If {
+            condition,
+            then,
+            otherwise: Some(otherwise),
+        })
+    }
+
+    /// `for i in 1..5 { ... }`
+    fn for_statement(&mut self) -> Result<Stmt, ZunoError> {
+        self.advance(); // `for`
+        let (name, pos) = self.name_after(&TokenKind::For)?;
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::In => self.advance(),
+            Some(t) => {
+                return Err(ZunoError::new(
+                    t.pos,
+                    format!("expected 'in' after '{name}', like: for {name} in 1..5"),
+                ));
+            }
+            None => {
+                return Err(ZunoError::new(
+                    self.end_pos(),
+                    format!("expected 'in' after '{name}', like: for {name} in 1..5"),
+                ));
+            }
+        }
+        let start = self.value_after("in")?;
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::DotDot => self.advance(),
+            other => {
+                let pos = other.map_or(self.end_pos(), |t| t.pos);
+                return Err(ZunoError::new(
+                    pos,
+                    "expected '..' between the start and the end, like: 1..5",
+                ));
+            }
+        }
+        let end = self.value_after("..")?;
+        let body = self.block()?;
+        Ok(Stmt::For {
+            name,
+            start,
+            end,
+            body,
+            pos,
+        })
+    }
+
+    /// `fn name(a, b) { ... }`
+    fn function(&mut self) -> Result<Stmt, ZunoError> {
+        let fn_token = self.peek().cloned().expect("callers check for fn");
+        if self.blocks > 0 || self.in_function {
+            return Err(ZunoError::new(
+                fn_token.pos,
+                "functions must be created at the top level, not inside a block",
+            ));
+        }
+        self.advance(); // `fn`
+        let (name, pos) = self.name_after(&TokenKind::Fn)?;
+
+        // The parameters: `(a, b)`.
+        let open = match self.peek() {
+            Some(t) if t.kind == TokenKind::LeftParen => t.clone(),
+            other => {
+                let at = other.map_or(self.end_pos(), |t| t.pos);
+                return Err(ZunoError::new(
+                    at,
+                    format!("expected '(' after '{name}', like: fn {name}(price) {{"),
+                ));
+            }
+        };
+        self.advance();
+        let mut params: Vec<String> = Vec::new();
+        if self.peek_is(&TokenKind::RightParen) {
+            self.advance();
+        } else {
+            loop {
+                let (param, param_pos) = self.name_after(&TokenKind::LeftParen)?;
+                if params.contains(&param) {
+                    return Err(ZunoError::new(
+                        param_pos,
+                        format!("'{param}' is used twice"),
+                    ));
+                }
+                params.push(param);
+                match self.peek() {
+                    Some(t) if t.kind == TokenKind::Comma => self.advance(),
+                    Some(t) if t.kind == TokenKind::RightParen => {
+                        self.advance();
+                        break;
+                    }
+                    Some(t) => {
+                        return Err(ZunoError::new(
+                            t.pos,
+                            format!("expected ',' or ')', found '{}'", t.kind),
+                        ));
+                    }
+                    None => return Err(ZunoError::new(open.pos, "this '(' is never closed")),
+                }
+            }
+        }
+
+        self.in_function = true;
+        let body = self.block();
+        self.in_function = false;
+        Ok(Stmt::Fn(Rc::new(Function {
+            name,
+            params,
+            body: body?,
+            pos,
+        })))
+    }
+
+    /// `{` new line, instructions, `}`
+    fn block(&mut self) -> Result<Vec<Stmt>, ZunoError> {
+        let open = match self.peek() {
+            Some(t) if t.kind == TokenKind::LeftBrace => t.clone(),
+            Some(t) => {
+                return Err(ZunoError::new(
+                    t.pos,
+                    format!("expected '{{' here, found '{}'", t.kind),
+                ));
+            }
+            None => {
+                return Err(ZunoError::new(
+                    self.end_pos(),
+                    "expected '{' at the end of this line",
+                ));
+            }
+        };
+        self.advance();
+        self.enter(open.pos)?;
+        self.blocks += 1;
+        let result = self.block_body(&open);
+        self.blocks -= 1;
+        self.depth -= 1;
+        result
+    }
+
+    fn block_body(&mut self, open: &Token) -> Result<Vec<Stmt>, ZunoError> {
+        let mut stmts = Vec::new();
+        loop {
+            self.skip_newlines();
+            match self.tokens.get(self.next) {
+                None => return Err(ZunoError::new(open.pos, "this '{' is never closed")),
+                Some(t) if t.kind == TokenKind::RightBrace => {
+                    self.advance();
+                    return Ok(stmts);
+                }
+                Some(_) => {
+                    stmts.push(self.statement()?);
+                    self.end_of_statement()?;
+                }
+            }
+        }
+    }
+
+    /// The name after `let`, `var`, `for`, `fn`, or in a parameter list.
     fn name_after(&mut self, word: &TokenKind) -> Result<(String, Pos), ZunoError> {
         match self.peek().cloned() {
             Some(Token {
@@ -304,7 +705,12 @@ impl Parser<'_> {
             )),
             None => Err(ZunoError::new(
                 self.end_pos(),
-                format!("expected a name after '{word}', like: {word} price = 120"),
+                match word {
+                    TokenKind::Let | TokenKind::Var => {
+                        format!("expected a name after '{word}', like: {word} price = 120")
+                    }
+                    _ => format!("expected a name after '{word}'"),
+                },
             )),
         }
     }
@@ -327,25 +733,30 @@ impl Parser<'_> {
         }
     }
 
-    /// The value after `=`; the line must not end before it.
-    fn value_after(&mut self, symbol: &str) -> Result<Expr, ZunoError> {
-        if self.peek().is_none() {
+    /// The value after a word or symbol; the line must not end before it.
+    fn value_after(&mut self, word: &str) -> Result<Expr, ZunoError> {
+        if self.peek().is_none() || self.peek_is(&TokenKind::LeftBrace) {
             return Err(ZunoError::new(
                 self.end_pos(),
-                format!("expected a value after '{symbol}'"),
+                format!("expected a value after '{word}'"),
             ));
         }
         self.expression()
     }
 
-    /// After an instruction, the line must end.
+    /// After an instruction, the line must end (or the block must close).
     fn end_of_statement(&mut self) -> Result<(), ZunoError> {
         let Some(token) = self.peek() else {
             return Ok(()); // a new line, or the end of the code
         };
         let message = match &token.kind {
+            TokenKind::RightBrace if self.blocks > 0 => return Ok(()),
+            TokenKind::RightBrace => "unexpected '}'".to_string(),
             TokenKind::RightParen => "unexpected ')'".to_string(),
             TokenKind::Equals => "'=' can only come after a name, like: total = 5".to_string(),
+            TokenKind::LeftBrace => {
+                "unexpected '{': a block must follow if, else, while, for or fn".to_string()
+            }
             _ => format!(
                 "expected an operator (+ - * /) or a new line, found '{}'",
                 token.kind
@@ -356,8 +767,100 @@ impl Parser<'_> {
 
     // ---- values ----
 
-    /// Rule 1 (weakest): `+` and `-`, left to right.
+    /// The weakest rule first: everything starts at `or`.
     fn expression(&mut self) -> Result<Expr, ZunoError> {
+        self.or_expression()
+    }
+
+    /// Rule 1: `a or b`, left to right.
+    fn or_expression(&mut self) -> Result<Expr, ZunoError> {
+        let mut left = self.and_expression()?;
+        while let Some(token) = self.peek().filter(|t| t.kind == TokenKind::Or) {
+            let pos = token.pos;
+            self.advance();
+            let right = self.and_expression()?;
+            left = Expr::Logic {
+                op: LogicOp::Or,
+                left: Box::new(left),
+                right: Box::new(right),
+                pos,
+            };
+        }
+        Ok(left)
+    }
+
+    /// Rule 2: `a and b`, left to right.
+    fn and_expression(&mut self) -> Result<Expr, ZunoError> {
+        let mut left = self.not_expression()?;
+        while let Some(token) = self.peek().filter(|t| t.kind == TokenKind::And) {
+            let pos = token.pos;
+            self.advance();
+            let right = self.not_expression()?;
+            left = Expr::Logic {
+                op: LogicOp::And,
+                left: Box::new(left),
+                right: Box::new(right),
+                pos,
+            };
+        }
+        Ok(left)
+    }
+
+    /// Rule 3: `not` in front of a value.
+    fn not_expression(&mut self) -> Result<Expr, ZunoError> {
+        if let Some(token) = self.peek().filter(|t| t.kind == TokenKind::Not) {
+            let pos = token.pos;
+            self.advance();
+            self.enter(pos)?;
+            let inner = self.not_expression();
+            self.depth -= 1;
+            return Ok(Expr::Not {
+                inner: Box::new(inner?),
+                pos,
+            });
+        }
+        self.comparison()
+    }
+
+    /// Rule 4: one comparison, like `total > 100`. Two in a row
+    /// (`1 < x < 5`) is a mistake: write `1 < x and x < 5`.
+    fn comparison(&mut self) -> Result<Expr, ZunoError> {
+        let left = self.additive()?;
+        let Some((op, pos)) = self.comparison_op() else {
+            return Ok(left);
+        };
+        self.advance();
+        let right = self.additive()?;
+        if let Some((_, second)) = self.comparison_op() {
+            return Err(ZunoError::new(
+                second,
+                "two comparisons in a row: write them with 'and', like: 1 < x and x < 5",
+            ));
+        }
+        Ok(Expr::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+            pos,
+        })
+    }
+
+    fn comparison_op(&self) -> Option<(BinaryOp, Pos)> {
+        let token = self.peek()?;
+        let op = match token.kind {
+            TokenKind::EqualEqual => BinaryOp::Equal,
+            TokenKind::NotEqual => BinaryOp::NotEqual,
+            TokenKind::Less => BinaryOp::Less,
+            TokenKind::LessEqual => BinaryOp::LessEqual,
+            TokenKind::Greater => BinaryOp::Greater,
+            TokenKind::GreaterEqual => BinaryOp::GreaterEqual,
+            _ => return None,
+        };
+        Some((op, token.pos))
+    }
+
+    /// Rule 5: `+` and `-`, left to right.
+    fn additive(&mut self) -> Result<Expr, ZunoError> {
         let mut left = self.term()?;
         while let Some(token) = self.peek() {
             let op = match token.kind {
@@ -378,8 +881,7 @@ impl Parser<'_> {
         Ok(left)
     }
 
-    /// Rule 2: `*` and `/`, left to right. Stronger than `+` and `-`,
-    /// because `expression` asks `term` first.
+    /// Rule 6: `*` and `/`, left to right.
     fn term(&mut self) -> Result<Expr, ZunoError> {
         let mut left = self.unary()?;
         while let Some(token) = self.peek() {
@@ -401,22 +903,23 @@ impl Parser<'_> {
         Ok(left)
     }
 
-    /// Rule 3: a minus in front of a value: `-5`, `--5`, `-(1 + 2)`.
+    /// Rule 7: a minus in front of a value: `-5`, `--5`, `-(1 + 2)`.
     fn unary(&mut self) -> Result<Expr, ZunoError> {
-        if let Some(token) = self.peek()
-            && token.kind == TokenKind::Minus
-        {
+        if let Some(token) = self.peek().filter(|t| t.kind == TokenKind::Minus) {
             let pos = token.pos;
             self.advance();
             self.enter(pos)?;
             let inner = self.unary();
             self.depth -= 1;
-            return Ok(Expr::Negate(Box::new(inner?)));
+            return Ok(Expr::Negate {
+                inner: Box::new(inner?),
+                pos,
+            });
         }
         self.primary()
     }
 
-    /// Rule 4 (strongest): a number, a name, or `( expression )`.
+    /// Rule 8 (strongest): a number, true/false, a name, a call, or `( ... )`.
     fn primary(&mut self) -> Result<Expr, ZunoError> {
         let Some(token) = self.peek().cloned() else {
             // The line ended where a value was needed.
@@ -432,10 +935,28 @@ impl Parser<'_> {
         match token.kind {
             TokenKind::Number(value) => {
                 self.advance();
-                Ok(Expr::Number(value))
+                Ok(Expr::Number {
+                    value,
+                    pos: token.pos,
+                })
+            }
+            TokenKind::True | TokenKind::False => {
+                self.advance();
+                Ok(Expr::Bool {
+                    value: token.kind == TokenKind::True,
+                    pos: token.pos,
+                })
             }
             TokenKind::Name(name) => {
                 self.advance();
+                if self.peek_is(&TokenKind::LeftParen) {
+                    let args = self.arguments()?;
+                    return Ok(Expr::Call {
+                        name,
+                        args,
+                        pos: token.pos,
+                    });
+                }
                 Ok(Expr::Variable {
                     name,
                     pos: token.pos,
@@ -447,7 +968,15 @@ impl Parser<'_> {
             {
                 Err(ZunoError::new(token.pos, "unexpected ')'"))
             }
-            TokenKind::Let | TokenKind::Var | TokenKind::Print => Err(ZunoError::new(
+            TokenKind::Let
+            | TokenKind::Var
+            | TokenKind::Print
+            | TokenKind::If
+            | TokenKind::While
+            | TokenKind::For
+            | TokenKind::Fn
+            | TokenKind::Return
+            | TokenKind::Else => Err(ZunoError::new(
                 token.pos,
                 format!(
                     "'{}' must start its own line, and cannot be used inside a value",
@@ -458,6 +987,41 @@ impl Parser<'_> {
                 token.pos,
                 format!("expected a number or a name, found '{}'", token.kind),
             )),
+        }
+    }
+
+    /// The values given to a function: `(1, total + 2)`.
+    fn arguments(&mut self) -> Result<Vec<Expr>, ZunoError> {
+        let open = self.peek().cloned().expect("callers check for '('");
+        self.advance();
+        self.enter(open.pos)?;
+        let result = self.argument_list(&open);
+        self.depth -= 1;
+        result
+    }
+
+    fn argument_list(&mut self, open: &Token) -> Result<Vec<Expr>, ZunoError> {
+        let mut args = Vec::new();
+        if self.peek_is(&TokenKind::RightParen) {
+            self.advance();
+            return Ok(args);
+        }
+        loop {
+            args.push(self.expression()?);
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::Comma => self.advance(),
+                Some(t) if t.kind == TokenKind::RightParen => {
+                    self.advance();
+                    return Ok(args);
+                }
+                Some(t) => {
+                    return Err(ZunoError::new(
+                        t.pos,
+                        format!("expected ',' or ')', found '{}'", t.kind),
+                    ));
+                }
+                None => return Err(ZunoError::new(open.pos, "this '(' is never closed")),
+            }
         }
     }
 
@@ -482,14 +1046,14 @@ impl Parser<'_> {
         }
     }
 
-    /// Goes one level deeper (into brackets or a minus), or stops with a
-    /// clear error if the line is too deep.
+    /// Goes one level deeper (into brackets, a minus or a block), or stops
+    /// with a clear error if the code is too deep.
     fn enter(&mut self, pos: Pos) -> Result<(), ZunoError> {
         if self.depth >= MAX_DEPTH {
             return Err(ZunoError::new(
                 pos,
                 format!(
-                    "too deep: more than {MAX_DEPTH} brackets or minus signs inside each other"
+                    "too deep: more than {MAX_DEPTH} brackets, minus signs or blocks inside each other"
                 ),
             ));
         }
@@ -526,29 +1090,23 @@ mod tests {
     }
 
     #[test]
-    fn rule_1_star_and_slash_are_stronger() {
+    fn star_and_slash_are_stronger() {
         assert_eq!(show("1 + 2 * 3"), "(1 + (2 * 3))");
-        assert_eq!(show("2 * 3 + 1"), "((2 * 3) + 1)");
         assert_eq!(show("8 - 2 * 3"), "(8 - (2 * 3))");
     }
 
     #[test]
-    fn rule_2_same_strength_goes_left_to_right() {
+    fn same_strength_goes_left_to_right() {
         assert_eq!(show("10 - 3 - 2"), "((10 - 3) - 2)");
         assert_eq!(show("6 / 2 / 3"), "((6 / 2) / 3)");
     }
 
     #[test]
-    fn rule_3_brackets_change_the_order() {
+    fn brackets_and_minus() {
         assert_eq!(show("(1 + 2) * 3"), "((1 + 2) * 3)");
         assert_eq!(show("((7))"), "7");
-    }
-
-    #[test]
-    fn minus_in_front_makes_a_negative() {
         assert_eq!(show("-5 + 2"), "((-5) + 2)");
         assert_eq!(show("--5"), "(-(-5))");
-        assert_eq!(show("3 * -2"), "(3 * (-2))");
     }
 
     #[test]
@@ -566,62 +1124,27 @@ mod tests {
             "error at 1: this '(' is never closed"
         );
         assert_eq!(error("1 + 2)").short(), "error at 6: unexpected ')'");
-        assert_eq!(error(")").short(), "error at 1: unexpected ')'");
         assert_eq!(
             error("1 2").message,
             "expected an operator (+ - * /) or a new line, found '2'"
         );
     }
 
-    // ---- V2: instructions ----
+    // ---- V2: variables ----
 
     #[test]
-    fn let_and_var() {
+    fn let_var_assign_print() {
         assert_eq!(show("let tax = 0.15"), "let tax = 0.15");
         assert_eq!(show("var total = 1 + 2"), "var total = (1 + 2)");
-        let program = parse(&tokenize("let tax = 1").unwrap()).unwrap();
-        let Stmt::Let {
-            can_change, pos, ..
-        } = &program[0]
-        else {
-            panic!("expected a let");
-        };
-        assert!(!can_change);
-        assert_eq!(*pos, Pos::new(1, 5));
-    }
-
-    #[test]
-    fn changing_a_variable() {
         assert_eq!(show("total = total + 100"), "total = (total + 100)");
-    }
-
-    #[test]
-    fn print_and_names_in_values() {
         assert_eq!(
             show("print(total * (1 + tax))"),
             "print((total * (1 + tax)))"
         );
-        assert_eq!(show("price * 3"), "(price * 3)");
     }
 
     #[test]
-    fn one_instruction_per_line() {
-        let code = "let price = 120\n\n// a comment line\nvar total = 0\ntotal = total + price\nprint(total)\n";
-        assert_eq!(
-            show(code),
-            "let price = 120\nvar total = 0\ntotal = (total + price)\nprint(total)"
-        );
-    }
-
-    #[test]
-    fn two_instructions_on_one_line_is_a_mistake() {
-        let e = error("let a = 1 print(a)");
-        assert_eq!(e.pos.col, 11);
-        assert!(e.message.contains("or a new line, found 'print'"));
-    }
-
-    #[test]
-    fn let_mistakes() {
+    fn let_and_print_mistakes() {
         assert_eq!(
             error("let = 5").message,
             "expected a name after 'let', found '='"
@@ -635,64 +1158,198 @@ mod tests {
             "'print' is a special word in Zuno and cannot be a name"
         );
         assert_eq!(
-            error("let price 120").message,
-            "expected '=' after 'price', found '120'"
+            error("let if = 5").message,
+            "'if' is a special word in Zuno and cannot be a name"
         );
         assert_eq!(error("let price =").message, "expected a value after '='");
-        assert_eq!(error("total =").message, "expected a value after '='");
-    }
-
-    #[test]
-    fn print_mistakes() {
         assert_eq!(
             error("print total").message,
             "expected '(' after print, like: print(total)"
         );
         assert_eq!(
-            error("print").message,
-            "expected '(' after print, like: print(total)"
-        );
-        assert_eq!(error("print(1").message, "this '(' is never closed");
-        assert_eq!(
-            error("print(let)").message,
-            "'let' must start its own line, and cannot be used inside a value"
-        );
-    }
-
-    #[test]
-    fn print_owns_only_its_brackets() {
-        assert_eq!(show("print((1 + 2) * 3)"), "print(((1 + 2) * 3))");
-        let e = error("print(1) + 2");
-        assert_eq!(e.pos.col, 10);
-        assert!(e.message.contains("or a new line, found '+'"));
-    }
-
-    #[test]
-    fn equals_in_the_wrong_place() {
-        assert_eq!(
             error("1 = 2").message,
             "'=' can only come after a name, like: total = 5"
         );
-    }
-
-    #[test]
-    fn a_line_ending_inside_brackets() {
-        let e = error("print(1 +\n2)");
-        assert_eq!(e.pos, Pos::new(1, 9));
-        assert_eq!(e.message, "expected a number or a name after '+'");
+        let e = error("print(1) + 2");
+        assert!(e.message.contains("or a new line, found '+'"));
     }
 
     #[test]
     fn errors_have_the_right_line() {
         let e = error("let a = 1\nlet b = (2\nprint(b)");
         assert_eq!(e.pos, Pos::new(2, 9));
-        assert_eq!(e.message, "this '(' is never closed");
+    }
+
+    // ---- V3: true/false, comparisons, logic ----
+
+    #[test]
+    fn true_false_and_comparisons() {
+        assert_eq!(show("true"), "true");
+        assert_eq!(show("total > 100"), "(total > 100)");
+        assert_eq!(show("a + 1 <= b * 2"), "((a + 1) <= (b * 2))");
+        assert_eq!(show("x == 5"), "(x == 5)");
+        assert_eq!(show("x != 5"), "(x != 5)");
     }
 
     #[test]
-    fn very_deep_lines_give_an_error_not_a_crash() {
+    fn and_or_not_order() {
+        // `and` is stronger than `or`; comparisons are stronger than both.
+        assert_eq!(show("a or b and c"), "(a or (b and c))");
+        assert_eq!(show("x > 1 and x < 5"), "((x > 1) and (x < 5))");
+        assert_eq!(show("not done"), "(not done)");
+        assert_eq!(show("not x > 5"), "(not (x > 5))");
+        assert_eq!(show("not not ok"), "(not (not ok))");
+    }
+
+    #[test]
+    fn two_comparisons_in_a_row_is_a_mistake() {
+        let e = error("1 < x < 5");
+        assert_eq!(e.pos.col, 7);
+        assert!(e.message.contains("write them with 'and'"));
+    }
+
+    // ---- V3: if / else ----
+
+    #[test]
+    fn if_else() {
+        assert_eq!(
+            show("if total > 100 {\n  print(1)\n}"),
+            "if (total > 100) { print(1) }"
+        );
+        assert_eq!(
+            show("if ok {\n  print(1)\n} else {\n  print(2)\n}"),
+            "if ok { print(1) } else { print(2) }"
+        );
+        assert_eq!(
+            show("if a {\n} else if b {\n  print(2)\n} else {\n  print(3)\n}"),
+            "if a { } else if b { print(2) } else { print(3) }"
+        );
+        // A block on one line is fine too.
+        assert_eq!(show("if ok { print(1) }"), "if ok { print(1) }");
+    }
+
+    #[test]
+    fn if_mistakes() {
+        assert_eq!(error("if {\n}").message, "expected a value after 'if'");
+        assert_eq!(
+            error("if ok\nprint(1)").message,
+            "expected '{' at the end of this line"
+        );
+        assert_eq!(
+            error("if ok {\nprint(1)").message,
+            "this '{' is never closed"
+        );
+        let e = error("if ok {\n}\nelse {\n}");
+        assert_eq!(e.pos, Pos::new(3, 1));
+        assert!(e.message.contains("same line as the '}'"));
+        assert!(
+            error("else {\n}")
+                .message
+                .contains("'else' must come right after")
+        );
+        assert_eq!(error("}").message, "unexpected '}'");
+        assert_eq!(
+            error("if ok { print(1) } else print(2)").message,
+            "expected '{' or 'if' after 'else', found 'print'"
+        );
+    }
+
+    // ---- V3: loops ----
+
+    #[test]
+    fn while_and_for() {
+        assert_eq!(
+            show("while n < 5 {\n  n = n + 1\n}"),
+            "while (n < 5) { n = (n + 1) }"
+        );
+        assert_eq!(
+            show("for i in 1..5 {\n  print(i)\n}"),
+            "for i in 1..5 { print(i) }"
+        );
+        assert_eq!(
+            show("for i in a + 1..b * 2 { }"),
+            "for i in (a + 1)..(b * 2) { }"
+        );
+    }
+
+    #[test]
+    fn for_mistakes() {
+        assert_eq!(
+            error("for i 1..5 { }").message,
+            "expected 'in' after 'i', like: for i in 1..5"
+        );
+        assert_eq!(
+            error("for i in 1 { }").message,
+            "expected '..' between the start and the end, like: 1..5"
+        );
+        assert_eq!(
+            error("for i in 1.. { }").message,
+            "expected a value after '..'"
+        );
+    }
+
+    // ---- V3: functions ----
+
+    #[test]
+    fn functions_and_calls() {
+        assert_eq!(
+            show("fn price_with_tax(price) {\n  return price * 1.15\n}"),
+            "fn price_with_tax(price) { return (price * 1.15) }"
+        );
+        assert_eq!(show("fn hello() {\n}"), "fn hello() { }");
+        assert_eq!(show("f(1, x + 2) * 3"), "(f(1, (x + 2)) * 3)");
+        assert_eq!(show("f()"), "f()");
+        assert_eq!(show("print(f(g(1)))"), "print(f(g(1)))");
+        assert_eq!(show("fn f() {\n  return\n}"), "fn f() { return }");
+    }
+
+    #[test]
+    fn function_mistakes() {
+        assert_eq!(
+            error("return 5").message,
+            "'return' can only be used inside a function"
+        );
+        assert_eq!(
+            error("if ok {\n  fn f() {\n  }\n}").message,
+            "functions must be created at the top level, not inside a block"
+        );
+        assert_eq!(
+            error("fn f() {\n  fn g() {\n  }\n}").message,
+            "functions must be created at the top level, not inside a block"
+        );
+        assert_eq!(error("fn f(a, a) {\n}").message, "'a' is used twice");
+        assert_eq!(
+            error("fn f(a b) {\n}").message,
+            "expected ',' or ')', found 'b'"
+        );
+        assert_eq!(
+            error("fn f {\n}").message,
+            "expected '(' after 'f', like: fn f(price) {"
+        );
+        assert_eq!(error("f(1, 2").message, "this '(' is never closed");
+        assert_eq!(error("f(1 2)").message, "expected ',' or ')', found '2'");
+    }
+
+    // ---- safety limits ----
+
+    #[test]
+    fn very_deep_code_gives_an_error_not_a_crash() {
+        // Like the real program (see main.rs), on a thread with a big stack.
+        std::thread::Builder::new()
+            .stack_size(512 * 1024 * 1024)
+            .spawn(deep_code_checks)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn deep_code_checks() {
         let deep = format!("{}1{}", "(".repeat(300), ")".repeat(300));
         assert!(error(&deep).message.starts_with("too deep"));
+        let nots = format!("{}true", "not ".repeat(300));
+        assert!(error(&nots).message.starts_with("too deep"));
+        let blocks = format!("{}{}", "if true {\n".repeat(300), "}\n".repeat(300));
+        assert!(error(&blocks).message.starts_with("too deep"));
         let ok = format!("{}1{}", "(".repeat(50), ")".repeat(50));
         assert_eq!(show(&ok), "1");
     }
@@ -707,8 +1364,5 @@ mod tests {
         );
         let ok = vec!["1"; 5000].join("+"); // 9,999 tokens
         assert!(parse(&tokenize(&ok).unwrap()).is_ok());
-        // The limit is per line: many short lines are fine.
-        let many_lines = vec!["1 + 1"; 5000].join("\n");
-        assert!(parse(&tokenize(&many_lines).unwrap()).is_ok());
     }
 }

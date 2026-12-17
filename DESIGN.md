@@ -46,6 +46,40 @@ Like Python and Go. Less to type, and the end of a line is the end of an instruc
 
 Like Python: clear, and easy to find in code.
 
+## Blocks: `{ }`
+
+Like Go, Rust and TypeScript (three of Zuno's four inspirations). It is always clear where a
+block starts and ends, and copy-pasting code cannot break it (with indentation it can).
+`else` goes on the same line as the `}` before it, like Go: `} else {`.
+
+## `and`, `or`, `not` as words
+
+Like Python. Words read more easily than `&&`, `||`, `!`, which fits "readable like Python".
+People who type `&&` get a friendly hint: `use 'and' instead of '&&'`.
+
+## `if` and `while` only accept `true` or `false`
+
+Like Go and Rust. In some languages `if 5 { }` or `if name { }` quietly means "yes", which
+hides mistakes. In Zuno it is an error that says what was found.
+
+## `for i in 1..5` counts from 1 to 5, both included
+
+People count "1 to 5" with both ends. (Rust's `1..5` stops at 4; Zuno chose the human
+meaning.) If the start is after the end, the loop runs zero times. The counter is fixed inside
+the loop, like a `let`.
+
+## Functions see only what you give them
+
+A function sees its own parameters and variables, and other functions, but not the variables
+of the code around it. What it needs, you pass in. This makes a function easy to understand
+and test on its own: nothing outside can change what it does. Parameters are fixed, like `let`.
+Functions are created at the top level, and can be used above where they are written.
+
+## Blocks keep their variables
+
+Variables made inside `{ }` disappear when the block ends. A name that is still in sight
+cannot be created again (no hidden "shadowing"), so one name always means one thing.
+
 ## Errors
 
 - Positions count from 1 (line 1, column 1), because people count from 1.
@@ -59,6 +93,11 @@ Like Python: clear, and easy to find in code.
 
 Zuno never crashes on strange input; it explains instead:
 
-- at most 200 brackets or minus signs inside each other
+- at most 200 brackets, minus signs or blocks inside each other
 - at most 10,000 numbers, names and symbols on one line
-- Zuno runs on a thread with a 64 MB stack, because Windows gives programs only 1 MB
+- at most 1,000 function calls inside each other ("does a function keep calling itself
+  forever?"), and at most 20,000 steps inside each other in total
+- Zuno runs on a thread with a 512 MB stack reservation, because Windows gives programs only
+  1 MB and debug builds need up to about 12 KB per step. It is address space, not memory: real
+  memory is only used as deep as a program actually goes. The limits above keep every program
+  inside it (tested in debug and release builds).

@@ -23,8 +23,52 @@ pub enum TokenKind {
     Var,
     /// The word `print`: shows a value.
     Print,
+    /// `if`
+    If,
+    /// `else`
+    Else,
+    /// `while`
+    While,
+    /// `for`
+    For,
+    /// `in`
+    In,
+    /// `fn`: creates a function.
+    Fn,
+    /// `return`: gives a value back from a function.
+    Return,
+    /// `true`
+    True,
+    /// `false`
+    False,
+    /// `and`
+    And,
+    /// `or`
+    Or,
+    /// `not`
+    Not,
     /// `=`
     Equals,
+    /// `==`
+    EqualEqual,
+    /// `!=`
+    NotEqual,
+    /// `<`
+    Less,
+    /// `<=`
+    LessEqual,
+    /// `>`
+    Greater,
+    /// `>=`
+    GreaterEqual,
+    /// `{`
+    LeftBrace,
+    /// `}`
+    RightBrace,
+    /// `,`
+    Comma,
+    /// `..` (a range, like `1..5`)
+    DotDot,
     /// `+`
     Plus,
     /// `-`
@@ -56,7 +100,29 @@ impl fmt::Display for TokenKind {
             TokenKind::Let => write!(f, "let"),
             TokenKind::Var => write!(f, "var"),
             TokenKind::Print => write!(f, "print"),
+            TokenKind::If => write!(f, "if"),
+            TokenKind::Else => write!(f, "else"),
+            TokenKind::While => write!(f, "while"),
+            TokenKind::For => write!(f, "for"),
+            TokenKind::In => write!(f, "in"),
+            TokenKind::Fn => write!(f, "fn"),
+            TokenKind::Return => write!(f, "return"),
+            TokenKind::True => write!(f, "true"),
+            TokenKind::False => write!(f, "false"),
+            TokenKind::And => write!(f, "and"),
+            TokenKind::Or => write!(f, "or"),
+            TokenKind::Not => write!(f, "not"),
             TokenKind::Equals => write!(f, "="),
+            TokenKind::EqualEqual => write!(f, "=="),
+            TokenKind::NotEqual => write!(f, "!="),
+            TokenKind::Less => write!(f, "<"),
+            TokenKind::LessEqual => write!(f, "<="),
+            TokenKind::Greater => write!(f, ">"),
+            TokenKind::GreaterEqual => write!(f, ">="),
+            TokenKind::LeftBrace => write!(f, "{{"),
+            TokenKind::RightBrace => write!(f, "}}"),
+            TokenKind::Comma => write!(f, ","),
+            TokenKind::DotDot => write!(f, ".."),
             TokenKind::Plus => write!(f, "+"),
             TokenKind::Minus => write!(f, "-"),
             TokenKind::Star => write!(f, "*"),
@@ -69,7 +135,10 @@ impl fmt::Display for TokenKind {
 }
 
 /// Words with a special meaning, which cannot be used as names.
-pub const KEYWORDS: [&str; 3] = ["let", "var", "print"];
+pub const KEYWORDS: [&str; 15] = [
+    "let", "var", "print", "if", "else", "while", "for", "in", "fn", "return", "true", "false",
+    "and", "or", "not",
+];
 
 /// Cuts code into tokens, or explains the first mistake.
 pub fn tokenize(text: &str) -> Result<Vec<Token>, ZunoError> {
@@ -113,6 +182,33 @@ pub fn tokenize(text: &str) -> Result<Vec<Token>, ZunoError> {
             continue;
         }
 
+        // Two-character tokens: `==` `!=` `<=` `>=` `..`
+        let next = chars.get(i + 1).copied();
+        let double = match (c, next) {
+            ('=', Some('=')) => Some(TokenKind::EqualEqual),
+            ('!', Some('=')) => Some(TokenKind::NotEqual),
+            ('<', Some('=')) => Some(TokenKind::LessEqual),
+            ('>', Some('=')) => Some(TokenKind::GreaterEqual),
+            ('.', Some('.')) => Some(TokenKind::DotDot),
+            _ => None,
+        };
+        if let Some(kind) = double {
+            tokens.push(Token { kind, pos });
+            i += 2;
+            continue;
+        }
+
+        // Friendly help for symbols from other languages.
+        let hint = match (c, next) {
+            ('&', Some('&')) => Some("use 'and' instead of '&&'"),
+            ('|', Some('|')) => Some("use 'or' instead of '||'"),
+            ('!', _) => Some("use 'not' instead of '!'"),
+            _ => None,
+        };
+        if let Some(hint) = hint {
+            return Err(ZunoError::new(pos, hint));
+        }
+
         // One-character tokens.
         let single = match c {
             '=' => Some(TokenKind::Equals),
@@ -122,6 +218,11 @@ pub fn tokenize(text: &str) -> Result<Vec<Token>, ZunoError> {
             '/' => Some(TokenKind::Slash),
             '(' => Some(TokenKind::LeftParen),
             ')' => Some(TokenKind::RightParen),
+            '{' => Some(TokenKind::LeftBrace),
+            '}' => Some(TokenKind::RightBrace),
+            ',' => Some(TokenKind::Comma),
+            '<' => Some(TokenKind::Less),
+            '>' => Some(TokenKind::Greater),
             _ => None,
         };
         if let Some(kind) = single {
@@ -136,7 +237,8 @@ pub fn tokenize(text: &str) -> Result<Vec<Token>, ZunoError> {
             while i < chars.len() && chars[i].is_ascii_digit() {
                 i += 1;
             }
-            if i < chars.len() && chars[i] == '.' {
+            // A dot followed by a digit is a decimal; `1..5` is a range.
+            if i < chars.len() && chars[i] == '.' && chars.get(i + 1) != Some(&'.') {
                 i += 1; // the dot
                 if i >= chars.len() || !chars[i].is_ascii_digit() {
                     return Err(ZunoError::new(
@@ -174,6 +276,18 @@ pub fn tokenize(text: &str) -> Result<Vec<Token>, ZunoError> {
                 "let" => TokenKind::Let,
                 "var" => TokenKind::Var,
                 "print" => TokenKind::Print,
+                "if" => TokenKind::If,
+                "else" => TokenKind::Else,
+                "while" => TokenKind::While,
+                "for" => TokenKind::For,
+                "in" => TokenKind::In,
+                "fn" => TokenKind::Fn,
+                "return" => TokenKind::Return,
+                "true" => TokenKind::True,
+                "false" => TokenKind::False,
+                "and" => TokenKind::And,
+                "or" => TokenKind::Or,
+                "not" => TokenKind::Not,
                 _ => TokenKind::Name(word),
             };
             tokens.push(Token { kind, pos });
@@ -371,5 +485,63 @@ mod tests {
     fn errors_on_later_lines_have_the_right_line() {
         let e = error("let a = 1\nlet b = 2 & 3");
         assert_eq!(e.pos, Pos::new(2, 11));
+    }
+
+    // ---- V3: blocks, comparisons, logic, functions ----
+
+    #[test]
+    fn v3_keywords() {
+        assert_eq!(
+            kinds("if else while for in fn return true false and or not"),
+            vec![
+                If, Else, While, For, In, Fn, Return, True, False, And, Or, Not
+            ]
+        );
+    }
+
+    #[test]
+    fn comparisons() {
+        assert_eq!(
+            kinds("== != < <= > >= ="),
+            vec![
+                EqualEqual,
+                NotEqual,
+                Less,
+                LessEqual,
+                Greater,
+                GreaterEqual,
+                Equals
+            ]
+        );
+        assert_eq!(kinds("a<=b"), vec![name("a"), LessEqual, name("b")]);
+    }
+
+    #[test]
+    fn braces_commas_and_ranges() {
+        assert_eq!(
+            kinds("fn f(a, b) { }"),
+            vec![
+                Fn,
+                name("f"),
+                LeftParen,
+                name("a"),
+                Comma,
+                name("b"),
+                RightParen,
+                LeftBrace,
+                RightBrace
+            ]
+        );
+        assert_eq!(kinds("1..5"), vec![n("1"), DotDot, n("5")]);
+        assert_eq!(kinds("1.5..2"), vec![n("1.5"), DotDot, n("2")]);
+    }
+
+    #[test]
+    fn friendly_help_for_other_languages_symbols() {
+        assert_eq!(error("a && b").message, "use 'and' instead of '&&'");
+        assert_eq!(error("a || b").message, "use 'or' instead of '||'");
+        assert_eq!(error("!done").message, "use 'not' instead of '!'");
+        // A single `&` is still just an unknown character.
+        assert_eq!(error("2 & 3").message, "unexpected character '&'");
     }
 }

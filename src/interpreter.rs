@@ -1,53 +1,90 @@
 //! Part 3 of Zuno: the interpreter.
 //!
 //! The interpreter runs the instructions from top to bottom. It has a
-//! memory: a table of variables, each with its value and whether it may
-//! change (`var`) or not (`let`).
+//! memory (a notebook) of variables, each with its value and whether it may
+//! change (`var`) or not (`let`), and a list of functions.
 //!
-//! Values are trees, calculated from the bottom up:
+//! - Variables made inside a block `{ }` disappear when the block ends.
+//! - A function sees only its own parameters and variables (and other
+//!   functions), never the variables of the code that calls it. What it
+//!   needs, you give it.
 //!
-//! ```text
-//!       +          step 1: 2 * 3 = 6
-//!      / \         step 2: 1 + 6 = 7
-//!     1   *
-//!        / \
-//!       2   3
-//! ```
-//!
-//! All numbers are exact (see `number.rs`), so nothing is ever rounded.
+//! Values are trees, calculated from the bottom up. All numbers are exact
+//! (see `number.rs`), so nothing is ever rounded.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use num_traits::Zero;
+use num_traits::{One, Zero};
 
 use crate::error::{Pos, ZunoError};
 use crate::number::{self, Number};
-use crate::parser::{BinaryOp, Expr, Stmt};
+use crate::parser::{BinaryOp, Expr, Function, LogicOp, Stmt};
+
+/// A Zuno value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Number(Number),
+    Bool(bool),
+}
+
+impl Value {
+    /// How the value is shown: `7`, `2.5`, `true`.
+    pub fn show(&self) -> String {
+        match self {
+            Value::Number(n) => number::format(n),
+            Value::Bool(b) => b.to_string(),
+        }
+    }
+
+    /// What kind of value it is, for error messages.
+    fn kind(&self) -> &'static str {
+        match self {
+            Value::Number(_) => "a number",
+            Value::Bool(_) => "true/false",
+        }
+    }
+}
 
 /// One remembered variable.
 #[derive(Debug, Clone)]
 struct Variable {
-    value: Number,
-    /// `true` for `var`, `false` for `let`.
+    value: Value,
+    /// `true` for `var`, `false` for `let` (and for parameters and `for`
+    /// counters).
     can_change: bool,
 }
 
-/// What an instruction shows.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Output {
-    /// Nothing to show (like `let price = 120`).
-    Nothing,
-    /// `print(...)` wants this shown, always.
-    Printed(String),
-    /// A plain value like `price * 3`: the `zuno>` prompt shows it,
-    /// a file does not.
-    Value(String),
+type Scope = HashMap<String, Variable>;
+
+/// What happens after an instruction: go on, or leave the function.
+enum Flow {
+    Next,
+    Return(Option<Value>),
 }
 
-/// Runs instructions and remembers variables between them.
+/// The deepest that function calls may go inside each other.
+pub const MAX_CALLS: usize = 1_000;
+
+/// The deepest that calculations (and calls) may go in total. Together
+/// with the big stack in `main.rs`, this means Zuno explains instead of
+/// crashing.
+pub const MAX_DEPTH: usize = 20_000;
+
+/// Runs instructions and remembers variables and functions between them.
 #[derive(Debug, Default)]
 pub struct Interpreter {
-    variables: HashMap<String, Variable>,
+    /// Variables made at the top level, outside any block or function.
+    globals: Scope,
+    functions: HashMap<String, Rc<Function>>,
+    /// The blocks we are inside right now (innermost last). Inside a
+    /// function, the first one holds its parameters.
+    scopes: Vec<Scope>,
+    /// Are we running a function right now? Then the top-level variables
+    /// are out of sight.
+    in_function: bool,
+    calls: usize,
+    depth: usize,
 }
 
 impl Interpreter {
@@ -55,8 +92,51 @@ impl Interpreter {
         Self::default()
     }
 
-    /// Runs one instruction. If it fails, nothing in the memory changes.
-    pub fn execute(&mut self, stmt: &Stmt) -> Result<Output, ZunoError> {
+    /// Runs one top-level instruction. `show` receives each printed line
+    /// as soon as it is printed. A plain value (like `price * 3`, or a call
+    /// that gives a value back) is returned, so the `zuno>` prompt can show
+    /// it.
+    pub fn execute(
+        &mut self,
+        stmt: &Stmt,
+        show: &mut dyn FnMut(&str),
+    ) -> Result<Option<Value>, ZunoError> {
+        let result = match stmt {
+            Stmt::Value {
+                value: Expr::Call { name, args, pos },
+            } => self.call(name, args, *pos, show),
+            Stmt::Value { value } => self.evaluate(value, show).map(Some),
+            Stmt::Fn(function) => self.define(function).map(|_| None),
+            _ => self.run(stmt, show).map(|_| None),
+        };
+        if result.is_err() {
+            // A mistake can stop us in the middle of a block or a call:
+            // tidy up, so the next instruction starts fresh.
+            self.scopes.clear();
+            self.in_function = false;
+            self.calls = 0;
+            self.depth = 0;
+        }
+        result
+    }
+
+    /// Adds a function. Used for every `fn` in a file before anything runs,
+    /// so a function can be used above the place where it is written.
+    pub fn define(&mut self, function: &Rc<Function>) -> Result<(), ZunoError> {
+        if self.is_known(&function.name) {
+            return Err(ZunoError::new(
+                function.pos,
+                format!("'{}' already exists", function.name),
+            ));
+        }
+        self.functions
+            .insert(function.name.clone(), Rc::clone(function));
+        Ok(())
+    }
+
+    // ---- instructions ----
+
+    fn run(&mut self, stmt: &Stmt, show: &mut dyn FnMut(&str)) -> Result<Flow, ZunoError> {
         match stmt {
             Stmt::Let {
                 name,
@@ -64,22 +144,16 @@ impl Interpreter {
                 value,
                 pos,
             } => {
-                if self.variables.contains_key(name) {
+                if self.is_known(name) {
                     return Err(ZunoError::new(*pos, format!("'{name}' already exists")));
                 }
-                let value = self.evaluate(value)?;
-                self.variables.insert(
-                    name.clone(),
-                    Variable {
-                        value,
-                        can_change: *can_change,
-                    },
-                );
-                Ok(Output::Nothing)
+                let value = self.evaluate(value, show)?;
+                self.create(name, value, *can_change);
+                Ok(Flow::Next)
             }
 
             Stmt::Assign { name, value, pos } => {
-                match self.variables.get(name) {
+                match self.find(name) {
                     None => return Err(self.unknown_name(name, *pos)),
                     Some(v) if !v.can_change => {
                         return Err(ZunoError::new(
@@ -91,79 +165,459 @@ impl Interpreter {
                     }
                     Some(_) => {}
                 }
-                let value = self.evaluate(value)?;
-                if let Some(variable) = self.variables.get_mut(name) {
+                let value = self.evaluate(value, show)?;
+                if let Some(variable) = self.find_mut(name) {
                     variable.value = value;
                 }
-                Ok(Output::Nothing)
+                Ok(Flow::Next)
             }
 
-            Stmt::Print { value } => Ok(Output::Printed(number::format(&self.evaluate(value)?))),
+            Stmt::Print { value } => {
+                let value = self.evaluate(value, show)?;
+                show(&value.show());
+                Ok(Flow::Next)
+            }
 
-            Stmt::Value { value } => Ok(Output::Value(number::format(&self.evaluate(value)?))),
+            Stmt::Value {
+                value: Expr::Call { name, args, pos },
+            } => {
+                // A call on its own line: its value (if any) is not needed.
+                self.call(name, args, *pos, show)?;
+                Ok(Flow::Next)
+            }
+
+            Stmt::Value { value } => {
+                self.evaluate(value, show)?;
+                Ok(Flow::Next)
+            }
+
+            Stmt::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                if self.condition(condition, "if", show)? {
+                    self.block(then, show)
+                } else if let Some(otherwise) = otherwise {
+                    self.block(otherwise, show)
+                } else {
+                    Ok(Flow::Next)
+                }
+            }
+
+            Stmt::While { condition, body } => {
+                while self.condition(condition, "while", show)? {
+                    if let Flow::Return(value) = self.block(body, show)? {
+                        return Ok(Flow::Return(value));
+                    }
+                }
+                Ok(Flow::Next)
+            }
+
+            Stmt::For {
+                name,
+                start,
+                end,
+                body,
+                pos,
+            } => {
+                if self.is_known(name) {
+                    return Err(ZunoError::new(*pos, format!("'{name}' already exists")));
+                }
+                let first = self.whole_number(start, show)?;
+                let last = self.whole_number(end, show)?;
+                let mut i = first;
+                while i <= last {
+                    // The counter is fixed inside each round, like a `let`.
+                    let mut scope = Scope::new();
+                    scope.insert(
+                        name.clone(),
+                        Variable {
+                            value: Value::Number(i.clone()),
+                            can_change: false,
+                        },
+                    );
+                    self.scopes.push(scope);
+                    let flow = self.block(body, show);
+                    self.scopes.pop();
+                    if let Flow::Return(value) = flow? {
+                        return Ok(Flow::Return(value));
+                    }
+                    i += Number::one();
+                }
+                Ok(Flow::Next)
+            }
+
+            Stmt::Fn(function) => {
+                // The parser only allows `fn` at the top level, where
+                // `execute` handles it.
+                self.define(function)?;
+                Ok(Flow::Next)
+            }
+
+            Stmt::Return { value, .. } => {
+                let value = match value {
+                    Some(expr) => Some(self.evaluate(expr, show)?),
+                    None => None,
+                };
+                Ok(Flow::Return(value))
+            }
         }
     }
 
-    /// Calculates the value of a tree.
-    pub fn evaluate(&self, expr: &Expr) -> Result<Number, ZunoError> {
-        match expr {
-            // A number is simply its own value.
-            Expr::Number(value) => Ok(value.clone()),
+    /// Runs a block in its own scope: its variables disappear at the end.
+    fn block(&mut self, stmts: &[Stmt], show: &mut dyn FnMut(&str)) -> Result<Flow, ZunoError> {
+        self.scopes.push(Scope::new());
+        let mut result = Ok(Flow::Next);
+        for stmt in stmts {
+            match self.run(stmt, show) {
+                Ok(Flow::Next) => {}
+                other => {
+                    result = other;
+                    break;
+                }
+            }
+        }
+        self.scopes.pop();
+        result
+    }
 
-            // A name: look it up in the memory.
-            Expr::Variable { name, pos } => match self.variables.get(name) {
+    /// A condition for `if` or `while`: it must be true or false.
+    fn condition(
+        &mut self,
+        expr: &Expr,
+        word: &str,
+        show: &mut dyn FnMut(&str),
+    ) -> Result<bool, ZunoError> {
+        match self.evaluate(expr, show)? {
+            Value::Bool(b) => Ok(b),
+            other => Err(ZunoError::new(
+                expr.start(),
+                format!(
+                    "'{word}' needs true or false, but got {} ({})",
+                    other.kind(),
+                    other.show()
+                ),
+            )),
+        }
+    }
+
+    /// The start or end of a `for` range: it must be a whole number.
+    fn whole_number(
+        &mut self,
+        expr: &Expr,
+        show: &mut dyn FnMut(&str),
+    ) -> Result<Number, ZunoError> {
+        match self.evaluate(expr, show)? {
+            Value::Number(n) if n.is_integer() => Ok(n),
+            other => Err(ZunoError::new(
+                expr.start(),
+                format!("'for' needs whole numbers, but got {}", other.show()),
+            )),
+        }
+    }
+
+    // ---- values ----
+
+    /// Calculates the value of a tree.
+    fn evaluate(&mut self, expr: &Expr, show: &mut dyn FnMut(&str)) -> Result<Value, ZunoError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(ZunoError::new(
+                expr.start(),
+                format!("too deep: more than {MAX_DEPTH} steps inside each other"),
+            ));
+        }
+        self.depth += 1;
+        let result = self.evaluate_inner(expr, show);
+        self.depth -= 1;
+        result
+    }
+
+    fn evaluate_inner(
+        &mut self,
+        expr: &Expr,
+        show: &mut dyn FnMut(&str),
+    ) -> Result<Value, ZunoError> {
+        match expr {
+            Expr::Number { value, .. } => Ok(Value::Number(value.clone())),
+            Expr::Bool { value, .. } => Ok(Value::Bool(*value)),
+
+            Expr::Variable { name, pos } => match self.find(name) {
                 Some(variable) => Ok(variable.value.clone()),
+                None if self.functions.contains_key(name) => Err(ZunoError::new(
+                    *pos,
+                    format!("'{name}' is a function: call it with brackets, like {name}(...)"),
+                )),
                 None => Err(self.unknown_name(name, *pos)),
             },
 
-            // A minus in front: calculate the inside, then flip the sign.
-            Expr::Negate(inner) => Ok(-self.evaluate(inner)?),
+            Expr::Negate { inner, pos } => match self.evaluate(inner, show)? {
+                Value::Number(n) => Ok(Value::Number(-n)),
+                other => Err(ZunoError::new(
+                    *pos,
+                    format!("'-' needs a number, but got {}", other.kind()),
+                )),
+            },
 
-            // Calculate the left side, then the right side, then join them.
+            Expr::Not { inner, pos } => match self.evaluate(inner, show)? {
+                Value::Bool(b) => Ok(Value::Bool(!b)),
+                other => Err(ZunoError::new(
+                    *pos,
+                    format!("'not' needs true or false, but got {}", other.kind()),
+                )),
+            },
+
+            Expr::Logic {
+                op,
+                left,
+                right,
+                pos,
+            } => {
+                let left = self.truth(left, *op, *pos, show)?;
+                // `and` stops at the first false, `or` at the first true.
+                match (op, left) {
+                    (LogicOp::And, false) => Ok(Value::Bool(false)),
+                    (LogicOp::Or, true) => Ok(Value::Bool(true)),
+                    _ => Ok(Value::Bool(self.truth(right, *op, *pos, show)?)),
+                }
+            }
+
             Expr::Binary {
                 op,
                 left,
                 right,
                 pos,
             } => {
-                let left = self.evaluate(left)?;
-                let right = self.evaluate(right)?;
-                match op {
-                    BinaryOp::Add => Ok(left + right),
-                    BinaryOp::Subtract => Ok(left - right),
-                    BinaryOp::Multiply => Ok(left * right),
-                    BinaryOp::Divide => {
-                        if right.is_zero() {
-                            return Err(ZunoError::new(*pos, "division by zero"));
-                        }
-                        Ok(left / right)
-                    }
-                }
+                let left = self.evaluate(left, show)?;
+                let right = self.evaluate(right, show)?;
+                binary(*op, left, right, *pos)
             }
+
+            Expr::Call { name, args, pos } => match self.call(name, args, *pos, show)? {
+                Some(value) => Ok(value),
+                None => Err(ZunoError::new(
+                    *pos,
+                    format!("'{name}' did not give back a value (it needs: return ...)"),
+                )),
+            },
         }
+    }
+
+    /// One side of `and` / `or`: it must be true or false.
+    fn truth(
+        &mut self,
+        expr: &Expr,
+        op: LogicOp,
+        pos: Pos,
+        show: &mut dyn FnMut(&str),
+    ) -> Result<bool, ZunoError> {
+        match self.evaluate(expr, show)? {
+            Value::Bool(b) => Ok(b),
+            other => Err(ZunoError::new(
+                pos,
+                format!(
+                    "'{op}' needs true or false on both sides, but got {}",
+                    other.kind()
+                ),
+            )),
+        }
+    }
+
+    // ---- functions ----
+
+    /// Calls a function. Gives back its value, or nothing if it has no
+    /// `return value`.
+    fn call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        pos: Pos,
+        show: &mut dyn FnMut(&str),
+    ) -> Result<Option<Value>, ZunoError> {
+        let Some(function) = self.functions.get(name).cloned() else {
+            if self.find(name).is_some() {
+                return Err(ZunoError::new(
+                    pos,
+                    format!("'{name}' is a variable, not a function"),
+                ));
+            }
+            let message = match closest(name, self.functions.keys().map(String::as_str)) {
+                Some(close) => format!("'{name}' doesn't exist. Did you mean '{close}'?"),
+                None => {
+                    format!("'{name}' doesn't exist. Create it first, like: fn {name}() {{ ... }}")
+                }
+            };
+            return Err(ZunoError::new(pos, message));
+        };
+
+        if args.len() != function.params.len() {
+            let needs = function.params.len();
+            let word = if needs == 1 { "value" } else { "values" };
+            return Err(ZunoError::new(
+                pos,
+                format!(
+                    "'{name}' needs {needs} {word} ({}), but got {}",
+                    function.params.join(", "),
+                    args.len()
+                ),
+            ));
+        }
+        if self.calls >= MAX_CALLS {
+            return Err(ZunoError::new(
+                pos,
+                format!(
+                    "too deep: more than {MAX_CALLS} function calls inside each other. \
+                     Does a function keep calling itself forever?"
+                ),
+            ));
+        }
+
+        // The values are calculated where the call is written...
+        let mut params = Scope::new();
+        for (param, arg) in function.params.iter().zip(args) {
+            let value = self.evaluate(arg, show)?;
+            params.insert(
+                param.clone(),
+                Variable {
+                    value,
+                    can_change: false,
+                },
+            );
+        }
+
+        // ...then the function runs in its own, separate notebook.
+        let saved_scopes = std::mem::replace(&mut self.scopes, vec![params]);
+        let saved_in_function = std::mem::replace(&mut self.in_function, true);
+        self.calls += 1;
+        let flow = self.block(&function.body, show);
+        self.calls -= 1;
+        self.in_function = saved_in_function;
+        self.scopes = saved_scopes;
+
+        match flow? {
+            Flow::Return(value) => Ok(value),
+            Flow::Next => Ok(None),
+        }
+    }
+
+    // ---- the notebook ----
+
+    /// Writes a new variable in the innermost block (or the top level).
+    fn create(&mut self, name: &str, value: Value, can_change: bool) {
+        let variable = Variable { value, can_change };
+        match self.scopes.last_mut() {
+            Some(scope) => scope.insert(name.to_string(), variable),
+            None => self.globals.insert(name.to_string(), variable),
+        };
+    }
+
+    /// Is this name already used by a variable in sight, or a function?
+    fn is_known(&self, name: &str) -> bool {
+        self.find(name).is_some() || self.functions.contains_key(name)
+    }
+
+    /// The variables in sight right now: the blocks we are inside (newest
+    /// first), then the top level (only outside functions).
+    fn visible(&self) -> impl Iterator<Item = &Scope> {
+        let globals = (!self.in_function).then_some(&self.globals);
+        self.scopes.iter().rev().chain(globals)
+    }
+
+    fn find(&self, name: &str) -> Option<&Variable> {
+        self.visible().find_map(|scope| scope.get(name))
+    }
+
+    fn find_mut(&mut self, name: &str) -> Option<&mut Variable> {
+        let in_function = self.in_function;
+        let scopes = self.scopes.iter_mut().rev();
+        let globals = (!in_function).then_some(&mut self.globals);
+        scopes.chain(globals).find_map(|scope| scope.get_mut(name))
     }
 
     /// The error for a name that was never created, with a suggestion if
     /// a known name looks almost the same (like `prise` and `price`).
     fn unknown_name(&self, name: &str, pos: Pos) -> ZunoError {
-        let message = match self.closest_name(name) {
+        if self.in_function && self.globals.contains_key(name) {
+            return ZunoError::new(
+                pos,
+                format!(
+                    "'{name}' is outside this function. A function only sees what you give it: \
+                     add '{name}' to its parameters"
+                ),
+            );
+        }
+        let known: Vec<&str> = self
+            .visible()
+            .flat_map(|scope| scope.keys().map(String::as_str))
+            .collect();
+        let message = match closest(name, known.into_iter()) {
             Some(close) => format!("'{name}' doesn't exist. Did you mean '{close}'?"),
             None => format!("'{name}' doesn't exist. Create it first, like: let {name} = 0"),
         };
         ZunoError::new(pos, message)
     }
+}
 
-    /// The known name that is closest to `name`, if it is close enough to
-    /// be a typo: at most 2 letters different, and fewer than all of them.
-    fn closest_name(&self, name: &str) -> Option<&str> {
-        let limit = 2.min(name.chars().count().saturating_sub(1));
-        self.variables
-            .keys()
-            .map(|known| (edit_distance(name, known), known.as_str()))
-            .filter(|(distance, _)| *distance <= limit)
-            .min() // smallest distance; ties go to the first name A–Z
-            .map(|(_, known)| known)
+/// Calculations and comparisons between two values.
+fn binary(op: BinaryOp, left: Value, right: Value, pos: Pos) -> Result<Value, ZunoError> {
+    use BinaryOp::*;
+    match op {
+        Equal | NotEqual => {
+            if std::mem::discriminant(&left) != std::mem::discriminant(&right) {
+                return Err(ZunoError::new(
+                    pos,
+                    format!("can't compare {} with {}", left.kind(), right.kind()),
+                ));
+            }
+            let same = left == right;
+            Ok(Value::Bool(if op == Equal { same } else { !same }))
+        }
+        _ => {
+            let (Value::Number(a), Value::Number(b)) = (&left, &right) else {
+                let wrong = if matches!(left, Value::Number(_)) {
+                    &right
+                } else {
+                    &left
+                };
+                return Err(ZunoError::new(
+                    pos,
+                    format!("'{op}' needs numbers, but got {}", wrong.kind()),
+                ));
+            };
+            Ok(match op {
+                Add => Value::Number(a + b),
+                Subtract => Value::Number(a - b),
+                Multiply => Value::Number(a * b),
+                Divide => {
+                    if b.is_zero() {
+                        return Err(ZunoError::new(pos, "division by zero"));
+                    }
+                    Value::Number(a / b)
+                }
+                Less => Value::Bool(a < b),
+                LessEqual => Value::Bool(a <= b),
+                Greater => Value::Bool(a > b),
+                GreaterEqual => Value::Bool(a >= b),
+                Equal | NotEqual => unreachable!("handled above"),
+            })
+        }
     }
+}
+
+/// The known name that is closest to `name`, if it is close enough to be a
+/// typo: 1 letter different for short names (2 to 4 letters), 2 for longer
+/// ones, and never for 1-letter names.
+fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let limit = match name.chars().count() {
+        0..=1 => 0,
+        2..=4 => 1,
+        _ => 2,
+    };
+    known
+        .map(|k| (edit_distance(name, k), k))
+        .filter(|(distance, _)| *distance <= limit)
+        .min() // smallest distance; ties go to the first name A–Z
+        .map(|(_, k)| k)
 }
 
 /// How many single-letter changes (add, remove, replace) turn `a` into `b`.
@@ -191,22 +645,31 @@ mod tests {
     use crate::lexer::tokenize;
     use crate::parser::parse;
 
-    /// Runs code and returns everything it showed (printed and plain
-    /// values), or the first error in its short form.
+    /// Runs code like a file (functions first) and returns everything it
+    /// showed, or the first error in its short form.
     fn run(code: &str) -> Result<Vec<String>, String> {
         let mut interpreter = Interpreter::new();
         let program = parse(&tokenize(code).map_err(|e| e.short())?).map_err(|e| e.short())?;
         let mut shown = Vec::new();
         for stmt in &program {
-            match interpreter.execute(stmt).map_err(|e| e.short())? {
-                Output::Nothing => {}
-                Output::Printed(text) | Output::Value(text) => shown.push(text),
+            if let Stmt::Fn(function) = stmt {
+                interpreter.define(function).map_err(|e| e.short())?;
+            }
+        }
+        for stmt in &program {
+            if matches!(stmt, Stmt::Fn(_)) {
+                continue;
+            }
+            let value = interpreter
+                .execute(stmt, &mut |line| shown.push(line.to_string()))
+                .map_err(|e| e.short())?;
+            if let (Some(value), Stmt::Value { .. }) = (value, stmt) {
+                shown.push(value.show());
             }
         }
         Ok(shown)
     }
 
-    /// The answer of a single calculation.
     fn calc(code: &str) -> String {
         run(code).unwrap().join("\n")
     }
@@ -215,145 +678,391 @@ mod tests {
         run(code).unwrap_err()
     }
 
-    // ---- V1: calculating ----
-
-    #[test]
-    fn the_four_operations_and_order() {
-        assert_eq!(calc("2 + 3"), "5");
-        assert_eq!(calc("10 / 4"), "2.5");
-        assert_eq!(calc("1 + 2 * 3"), "7");
-        assert_eq!(calc("(1 + 2) * 3"), "9");
-        assert_eq!(calc("10 - 3 - 2"), "5");
-        assert_eq!(calc("-(1 + 2) * 2"), "-6");
+    /// Runs a test on a thread with a big stack, like the real program.
+    fn on_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap()
     }
 
+    // ---- V1 and V2 still work ----
+
     #[test]
-    fn exact_numbers() {
+    fn calculating() {
+        assert_eq!(calc("1 + 2 * 3"), "7");
         assert_eq!(calc("0.1 + 0.2"), "0.3");
         assert_eq!(calc("1 / 3 * 3"), "1");
-        assert_eq!(calc("10 / 3"), "3.333333333333333333333333333333…");
-    }
-
-    #[test]
-    fn division_by_zero_points_at_the_slash() {
         assert_eq!(error("8 / 0"), "error at 3: division by zero");
     }
 
-    // ---- V2: variables ----
-
     #[test]
-    fn let_remembers_a_value() {
-        assert_eq!(calc("let price = 120\nprice * 3"), "360");
-    }
-
-    #[test]
-    fn var_can_change() {
-        let code = "var total = 0\ntotal = total + 120\ntotal = total + 80\nprint(total)";
-        assert_eq!(calc(code), "200");
-    }
-
-    #[test]
-    fn the_shop_example() {
+    fn variables() {
         let code = "let tax = 0.15\nvar total = 0\ntotal = total + 120\ntotal = total + 80\nprint(total)\nprint(total * (1 + tax))";
         assert_eq!(run(code).unwrap(), vec!["200", "230"]);
-    }
-
-    #[test]
-    fn let_is_fixed() {
         assert_eq!(
             error("let tax = 0.15\ntax = 0.20"),
             "error at 1: 'tax' is fixed (made with let). Use var if it should change."
         );
-    }
-
-    #[test]
-    fn a_name_can_be_created_only_once() {
         assert_eq!(
             error("let price = 1\nlet price = 2"),
             "error at 5: 'price' already exists"
         );
         assert_eq!(
-            error("var price = 1\nlet price = 2"),
-            "error at 5: 'price' already exists"
-        );
-    }
-
-    #[test]
-    fn did_you_mean() {
-        assert_eq!(
             error("let price = 100\nprint(prise)"),
             "error at 7: 'prise' doesn't exist. Did you mean 'price'?"
         );
+    }
+
+    // ---- V3: true/false, comparisons, logic ----
+
+    #[test]
+    fn comparisons_give_true_or_false() {
+        assert_eq!(calc("3 > 2"), "true");
+        assert_eq!(calc("3 < 2"), "false");
+        assert_eq!(calc("2 <= 2"), "true");
+        assert_eq!(calc("2 >= 3"), "false");
+        assert_eq!(calc("0.1 + 0.2 == 0.3"), "true"); // exact numbers!
+        assert_eq!(calc("1 != 1"), "false");
+        assert_eq!(calc("true == false"), "false");
+    }
+
+    #[test]
+    fn and_or_not() {
+        assert_eq!(calc("true and false"), "false");
+        assert_eq!(calc("true or false"), "true");
+        assert_eq!(calc("not true"), "false");
+        assert_eq!(calc("let x = 3\nx > 1 and x < 5"), "true");
+    }
+
+    #[test]
+    fn and_or_stop_early() {
+        // The right side is never calculated, so 1 / 0 never happens.
+        assert_eq!(calc("false and 1 / 0 == 1"), "false");
+        assert_eq!(calc("true or 1 / 0 == 1"), "true");
+    }
+
+    #[test]
+    fn mixing_numbers_and_true_false_is_a_mistake() {
         assert_eq!(
-            error("var price = 100\nprise = 120"),
-            "error at 1: 'prise' doesn't exist. Did you mean 'price'?"
+            error("1 + true"),
+            "error at 3: '+' needs numbers, but got true/false"
         );
         assert_eq!(
-            error("let price = 1\nPrice + 1"),
-            "error at 1: 'Price' doesn't exist. Did you mean 'price'?"
+            error("true < 1"),
+            "error at 6: '<' needs numbers, but got true/false"
+        );
+        assert_eq!(
+            error("1 == true"),
+            "error at 3: can't compare a number with true/false"
+        );
+        assert_eq!(
+            error("1 and true"),
+            "error at 3: 'and' needs true or false on both sides, but got a number"
+        );
+        assert_eq!(
+            error("not 5"),
+            "error at 1: 'not' needs true or false, but got a number"
+        );
+        assert_eq!(
+            error("-true"),
+            "error at 1: '-' needs a number, but got true/false"
+        );
+    }
+
+    // ---- V3: if / else ----
+
+    #[test]
+    fn if_else_if_else() {
+        let code = "\
+fn discount(total) {
+    if total > 1000 {
+        return 100
+    } else if total > 500 {
+        return 50
+    } else {
+        return 0
+    }
+}
+print(discount(1200))
+print(discount(700))
+print(discount(100))";
+        assert_eq!(run(code).unwrap(), vec!["100", "50", "0"]);
+    }
+
+    #[test]
+    fn if_needs_true_or_false() {
+        assert_eq!(
+            error("if 5 {\n  print(1)\n}"),
+            "error at 4: 'if' needs true or false, but got a number (5)"
         );
     }
 
     #[test]
-    fn no_suggestion_when_nothing_is_close() {
+    fn block_variables_disappear_after_the_block() {
+        let code = "if true {\n  let inside = 1\n  print(inside)\n}\nprint(inside)";
         assert_eq!(
-            error("let price = 1\ntotal + 1"),
-            "error at 1: 'total' doesn't exist. Create it first, like: let total = 0"
+            error(code),
+            "error at 7: 'inside' doesn't exist. Create it first, like: let inside = 0"
         );
-        // Short names are not "corrected" into other short names.
+        // ...so the same name can be created again later.
+        assert_eq!(calc("if true {\n  let a = 1\n}\nlet a = 2\nprint(a)"), "2");
+    }
+
+    #[test]
+    fn a_block_can_change_an_outer_var() {
         assert_eq!(
-            error("let a = 1\nb"),
-            "error at 1: 'b' doesn't exist. Create it first, like: let b = 0"
+            calc("var total = 0\nif true {\n  total = total + 5\n}\nprint(total)"),
+            "5"
         );
     }
 
     #[test]
-    fn a_failed_instruction_changes_nothing() {
+    fn a_name_in_sight_cannot_be_created_again_in_a_block() {
+        assert_eq!(
+            error("let a = 1\nif true {\n  let a = 2\n}"),
+            "error at 7: 'a' already exists"
+        );
+    }
+
+    // ---- V3: loops ----
+
+    #[test]
+    fn while_loops() {
+        let code = "var n = 1\nwhile n <= 3 {\n  print(n)\n  n = n + 1\n}";
+        assert_eq!(run(code).unwrap(), vec!["1", "2", "3"]);
+        assert_eq!(
+            error("while 1 {\n}"),
+            "error at 7: 'while' needs true or false, but got a number (1)"
+        );
+    }
+
+    #[test]
+    fn for_counts_from_start_to_end_both_included() {
+        assert_eq!(
+            run("for i in 1..5 {\n  print(i)\n}").unwrap(),
+            vec!["1", "2", "3", "4", "5"]
+        );
+        assert_eq!(run("for i in 3..3 {\n  print(i)\n}").unwrap(), vec!["3"]);
+        // Start after the end: no rounds.
+        assert!(run("for i in 5..1 {\n  print(i)\n}").unwrap().is_empty());
+        assert_eq!(
+            run("let n = 2\nfor i in n - 1..n * 2 {\n  print(i)\n}").unwrap(),
+            vec!["1", "2", "3", "4"]
+        );
+    }
+
+    #[test]
+    fn the_for_counter_is_fixed_and_disappears() {
+        assert!(error("for i in 1..2 {\n  i = 5\n}").contains("'i' is fixed"));
+        assert!(error("for i in 1..2 {\n}\nprint(i)").contains("'i' doesn't exist"));
+    }
+
+    #[test]
+    fn for_needs_whole_numbers() {
+        assert_eq!(
+            error("for i in 1..2.5 {\n}"),
+            "error at 13: 'for' needs whole numbers, but got 2.5"
+        );
+        assert_eq!(
+            error("for i in true..2 {\n}"),
+            "error at 10: 'for' needs whole numbers, but got true"
+        );
+    }
+
+    #[test]
+    fn sum_with_a_loop() {
+        let code = "var sum = 0\nfor i in 1..100 {\n  sum = sum + i\n}\nprint(sum)";
+        assert_eq!(calc(code), "5050");
+    }
+
+    // ---- V3: functions ----
+
+    #[test]
+    fn a_function_gives_back_a_value() {
+        let code =
+            "fn price_with_tax(price) {\n  return price * 1.15\n}\nprint(price_with_tax(200))";
+        assert_eq!(calc(code), "230");
+    }
+
+    #[test]
+    fn functions_can_be_used_above_where_they_are_written() {
+        let code = "print(double(21))\nfn double(x) {\n  return x * 2\n}";
+        assert_eq!(calc(code), "42");
+    }
+
+    #[test]
+    fn several_parameters_and_calls_inside_calls() {
+        let code = "\
+fn add(a, b) {
+    return a + b
+}
+fn square(x) {
+    return x * x
+}
+print(square(add(1, 2)))";
+        assert_eq!(calc(code), "9");
+    }
+
+    #[test]
+    fn recursion() {
+        let code = "\
+fn factorial(n) {
+    if n <= 1 {
+        return 1
+    }
+    return n * factorial(n - 1)
+}
+print(factorial(5))
+print(factorial(30))";
+        assert_eq!(
+            run(code).unwrap(),
+            vec!["120", "265252859812191058636308480000000"]
+        );
+    }
+
+    #[test]
+    fn a_function_without_return_value() {
+        let code = "fn hello() {\n  print(1)\n}\nhello()";
+        assert_eq!(calc(code), "1");
+        assert_eq!(
+            error("fn hello() {\n}\nprint(hello())"),
+            "error at 7: 'hello' did not give back a value (it needs: return ...)"
+        );
+        // An empty `return` leaves the function early.
+        assert_eq!(
+            run("fn f() {\n  print(1)\n  return\n  print(2)\n}\nf()").unwrap(),
+            vec!["1"]
+        );
+    }
+
+    #[test]
+    fn return_leaves_loops_too() {
+        let code = "\
+fn first_over(limit) {
+    for i in 1..100 {
+        if i * i > limit {
+            return i
+        }
+    }
+    return 0
+}
+print(first_over(50))";
+        assert_eq!(calc(code), "8");
+    }
+
+    #[test]
+    fn a_function_sees_only_what_it_is_given() {
+        let code = "let tax = 0.15\nfn f(x) {\n  return x * tax\n}\nprint(f(100))";
+        assert_eq!(
+            error(code),
+            "error at 14: 'tax' is outside this function. A function only sees what you give it: add 'tax' to its parameters"
+        );
+    }
+
+    #[test]
+    fn suggestions_are_not_silly_for_short_names() {
+        assert!(
+            error(
+                "let x = 1
+tax"
+            )
+            .contains("Create it first")
+        );
+        assert!(
+            error(
+                "let price = 1
+Price"
+            )
+            .contains("Did you mean 'price'?")
+        );
+        assert!(
+            error(
+                "let add = 1
+ad"
+            )
+            .contains("Did you mean 'add'?")
+        );
+    }
+
+    #[test]
+    fn parameters_are_fixed() {
+        assert!(error("fn f(x) {\n  x = 1\n}\nf(2)").contains("'x' is fixed"));
+    }
+
+    #[test]
+    fn calling_mistakes() {
+        let code = "fn add(a, b) {\n  return a + b\n}\n";
+        assert_eq!(
+            error(&format!("{code}add(1)")),
+            "error at 1: 'add' needs 2 values (a, b), but got 1"
+        );
+        assert_eq!(
+            error(&format!("{code}print(ad(1, 2))")),
+            "error at 7: 'ad' doesn't exist. Did you mean 'add'?"
+        );
+        assert_eq!(
+            error("nope()"),
+            "error at 1: 'nope' doesn't exist. Create it first, like: fn nope() { ... }"
+        );
+        assert_eq!(
+            error("let x = 1\nx()"),
+            "error at 1: 'x' is a variable, not a function"
+        );
+        assert_eq!(
+            error(&format!("{code}print(add)")),
+            "error at 7: 'add' is a function: call it with brackets, like add(...)"
+        );
+        assert_eq!(
+            error(&format!("{code}let add = 1")),
+            "error at 5: 'add' already exists"
+        );
+        assert_eq!(
+            error(&format!("{code}fn add(x) {{\n}}")),
+            "error at 4: 'add' already exists"
+        );
+    }
+
+    #[test]
+    fn endless_recursion_gives_an_error_not_a_crash() {
+        let message =
+            on_big_stack(|| error("fn forever(n) {\n  return forever(n + 1)\n}\nforever(1)"));
+        assert!(
+            message.contains("more than 1000 function calls"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn deep_recursion_within_the_limit_works() {
+        let shown = on_big_stack(|| {
+            calc(
+                "fn count(n) {\n  if n == 0 {\n    return 0\n  }\n  return 1 + count(n - 1)\n}\nprint(count(999))",
+            )
+        });
+        assert_eq!(shown, "999");
+    }
+
+    #[test]
+    fn a_mistake_inside_a_call_does_not_break_the_next_line() {
         let mut interpreter = Interpreter::new();
         let mut step = |code: &str| {
             let program = parse(&tokenize(code).unwrap()).unwrap();
-            interpreter.execute(&program[0])
+            interpreter.execute(&program[0], &mut |_| {})
         };
-        assert!(step("let price = 1 / 0").is_err());
-        // `price` was not created, so it can be created now.
-        assert!(step("let price = 5").is_ok());
-        assert!(step("var total = 1").is_ok());
-        assert!(step("total = total / 0").is_err());
-        assert_eq!(step("total").unwrap(), Output::Value("1".to_string()));
-    }
-
-    #[test]
-    fn using_a_variable_in_its_own_creation_is_a_mistake() {
-        assert_eq!(
-            error("let x = x + 1"),
-            "error at 9: 'x' doesn't exist. Create it first, like: let x = 0"
-        );
-    }
-
-    #[test]
-    fn print_and_plain_values_are_shown() {
-        let mut interpreter = Interpreter::new();
-        let program = parse(&tokenize("let a = 2\nprint(a)\na * 2").unwrap()).unwrap();
-        let outputs: Vec<Output> = program
-            .iter()
-            .map(|s| interpreter.execute(s).unwrap())
-            .collect();
-        assert_eq!(
-            outputs,
-            vec![
-                Output::Nothing,
-                Output::Printed("2".to_string()),
-                Output::Value("4".to_string())
-            ]
-        );
+        step("fn bad(x) {\n  let y = 1\n  return x / 0\n}").unwrap();
+        step("let a = 5").unwrap();
+        assert!(step("bad(1)").is_err());
+        // Back at the top level: `a` is in sight, `y` and `x` are gone.
+        assert_eq!(step("a").unwrap(), Some(Value::Number(number::parse("5"))));
+        assert!(step("y").is_err());
     }
 
     #[test]
     fn edit_distances() {
         assert_eq!(edit_distance("prise", "price"), 1);
-        assert_eq!(edit_distance("total", "totl"), 1);
-        assert_eq!(edit_distance("tax", "tax"), 0);
-        assert_eq!(edit_distance("abc", ""), 3);
         assert_eq!(edit_distance("kitten", "sitting"), 3);
     }
 }

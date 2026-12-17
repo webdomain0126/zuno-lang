@@ -1,0 +1,12 @@
+// factorial.zn: a function that calls itself, with exact numbers
+// Run it with: zuno run examples/factorial.zn
+
+fn factorial(n) {
+    if n <= 1 {
+        return 1
+    }
+    return n * factorial(n - 1)
+}
+
+print(factorial(5))     // 120
+print(factorial(30))    // no size limit: 265252859812191058636308480000000
