@@ -1,7 +1,8 @@
 name: Release
 
-# Runs when a version tag like v0.1.0 is pushed. It builds Zuno for Windows,
-# Linux and macOS and attaches the downloads to the GitHub release.
+# Runs when a version tag like v0.1.0 is pushed. First ONE job creates the
+# release (and removes broken drafts from earlier attempts), then four jobs
+# build Zuno for Windows, Linux and macOS and upload their files into it.
 on:
   push:
     tags: ["v*"]
@@ -9,8 +10,39 @@ on:
 permissions:
   contents: write
 
+env:
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+  TAG: ${{ github.ref_name }}
+
 jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remove draft releases left by earlier attempts
+        run: |
+          gh api "repos/$REPO/releases" --paginate \
+            --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" |
+          while read -r id; do
+            echo "Deleting draft release $id"
+            gh api -X DELETE "repos/$REPO/releases/$id"
+          done
+
+      - name: Create the release (once)
+        run: |
+          if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            echo "Release $TAG already exists"
+          else
+            gh release create "$TAG" --repo "$REPO" --verify-tag \
+              --title "Zuno $TAG" \
+              --notes "Zuno $TAG: see CHANGELOG.md for what's new.
+
+          Download the file for your computer below, unzip it, and run:
+          \`zuno run examples/hello.zn\` (Windows: \`zuno.exe run examples\\hello.zn\`)."
+          fi
+
   build:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
@@ -55,12 +87,6 @@ jobs:
           cp -r examples "$NAME"/
           tar czf "$NAME.tar.gz" "$NAME"
 
-      - uses: softprops/action-gh-release@v2
-        with:
-          name: Zuno ${{ github.ref_name }}
-          files: ${{ env.NAME }}.${{ matrix.archive }}
-          body: |
-            Zuno ${{ github.ref_name }}: see CHANGELOG.md for what's new.
-
-            Download the file for your computer below, unzip it, and run:
-            `zuno run examples/hello.zn` (Windows: `zuno.exe run examples\hello.zn`).
+      - name: Upload to the release
+        shell: bash
+        run: gh release upload "$TAG" "$NAME.${{ matrix.archive }}" --repo "$REPO" --clobber
