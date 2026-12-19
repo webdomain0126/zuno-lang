@@ -27,3 +27,10 @@ print("total: " + text(total))   // total: 180
 
 let days = ["Sat", "Sun"]
 print(days)            // ["Sat", "Sun"]
+
+// Handy tools
+print(sum(prices))           // 450
+print(max(prices))           // 250
+print(sort(prices))          // [80, 120, 250]
+print(has(prices, 80))       // true
+print(round(sum(prices) / 7, 2))   // 64.29

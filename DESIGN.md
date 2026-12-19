@@ -123,6 +123,25 @@ Other details:
   see. Text on its own is still shown without quotes.
 - Lists can't be joined with `+` or compared with `<` yet; `==` and `!=` compare items.
 
+## More built-ins
+
+Decided together in v0.2: `sum`, `min`, `max`, `has`, `sort` and `round`, all in the same
+function style as `len`.
+
+- **`sort` gives back a sorted copy**, and the original stays the same, like `sum`, `min` and
+  `max` give back an answer. So it works with `let` lists too. To sort a `var` list itself,
+  write `prices = sort(prices)`.
+- `sum([])` is `0`. `min([])` and `max([])` are mistakes: an empty list has no smallest item.
+- `sum` needs numbers. `min`, `max` and `sort` work on numbers or text.
+- Text is ordered A to Z **ignoring capitals**, so `"apple"` comes before `"Banana"` (plain
+  computer order would put every capital first). The same word with a capital comes first.
+- `has(prices, "Tisa")` is simply `false`: an item of a different kind is not in the list.
+- `round` rounds like at school: halves go away from zero (`round(2.5)` is `3`,
+  `round(-2.5)` is `-3`). `round(x)` gives a whole number; `round(x, 2)` keeps 2 decimals (at
+  most 100). Zuno numbers are exact, so `round(3.345, 2)` is really `3.35`, not `3.34` as in
+  languages with binary numbers.
+- The six names are built in, so they can't be used for variables or functions.
+
 ## Errors
 
 - Positions count from 1 (line 1, column 1), because people count from 1.

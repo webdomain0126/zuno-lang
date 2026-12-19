@@ -102,6 +102,10 @@ zuno> exit
 | `cart[1] = 100`, `add(cart, 80)`, `remove(cart, 2)` | change a `var` list |
 | `len(prices)` | how many items |
 | `for price in prices { ... }` | once for each item |
+| `sum(prices)`, `min(prices)`, `max(prices)` | add up, smallest, biggest |
+| `has(prices, 250)` | is the item in the list? (`true`/`false`) |
+| `sort(prices)` | a sorted copy: numbers small to big, text A to Z |
+| `round(10 / 3, 2)`, `round(2.5)` | round like at school: `3.33`, `3` |
 | `// a note` | a comment: Zuno ignores it |
 
 One instruction per line, with no `;`. Blocks use `{ }`, and `else` goes on the same line as
@@ -163,7 +167,7 @@ Why Zuno looks the way it does: see [DESIGN.md](DESIGN.md).
 - [x] **V3** `true`/`false`, comparisons, `and`/`or`/`not`, `if`/`else`, `while`, `for`, functions
 - [x] Text: `"Hello"`, joining with `+`, `text()` and `len()`
 - [x] **v0.1** release: downloads for Windows, Linux and macOS
-- [ ] **v0.2** (Feb 2027): lists (done in `main`, not released yet), more built-ins
+- [ ] **v0.2** (Feb 2027): lists and more built-ins (done in `main`, not released yet), long lists over several lines
 - [ ] **v0.3** (Apr 2027): reading and writing files, better errors
 - [ ] **v0.4** (Jun 2027): maps (key → value), modules (`use`)
 - [ ] **v0.5** (Sep 2027): optional types (`let x: number`)

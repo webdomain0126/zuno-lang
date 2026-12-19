@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::error::{Pos, ZunoError};
@@ -148,11 +149,20 @@ enum Flow {
     Return(Option<Value>),
 }
 
-/// Functions built into Zuno: `text(5)` turns a value into text,
-/// `len("Tisa")` counts the letters in a text (or the items in a list),
-/// `add(cart, 80)` adds an item to the end of a list, and
-/// `remove(cart, 2)` removes item number 2.
-pub const BUILT_IN: [&str; 4] = ["text", "len", "add", "remove"];
+/// Functions built into Zuno:
+/// - `text(5)` turns a value into text
+/// - `len("Tisa")` counts the letters in a text (or the items in a list)
+/// - `add(cart, 80)` adds an item to the end of a list, and
+///   `remove(cart, 2)` removes item number 2
+/// - `sum`, `min`, `max` of a list; `has(list, item)`; `sort(list)` gives
+///   back a sorted copy
+/// - `round(x)` and `round(x, 2)`: school rounding (2.5 → 3)
+pub const BUILT_IN: [&str; 10] = [
+    "text", "len", "add", "remove", "sum", "min", "max", "has", "sort", "round",
+];
+
+/// The most decimals `round` can keep.
+pub const MAX_DECIMALS: u32 = 100;
 
 /// The deepest that function calls may go inside each other.
 pub const MAX_CALLS: usize = 1_000;
@@ -706,13 +716,23 @@ impl Interpreter {
         show: &mut dyn FnMut(&str),
     ) -> Result<Option<Value>, ZunoError> {
         let needs = match name {
-            "add" | "remove" => 2,
+            "add" | "remove" | "has" => 2,
             _ => 1,
         };
-        if args.len() != needs {
+        if name == "round" && !matches!(args.len(), 1 | 2) {
+            return Err(ZunoError::new(
+                pos,
+                format!(
+                    "'round' needs 1 or 2 values (a number, and maybe how many decimals, like: round(3.345, 2)), but got {}",
+                    args.len()
+                ),
+            ));
+        }
+        if name != "round" && args.len() != needs {
             let example = match name {
                 "add" => " (a list and an item, like: add(cart, 80))",
                 "remove" => " (a list and an item number, like: remove(cart, 2))",
+                "has" => " (a list and an item, like: has(prices, 250))",
                 _ => "",
             };
             let word = if needs == 1 { "value" } else { "values" };
@@ -730,6 +750,37 @@ impl Interpreter {
         }
 
         let value = self.evaluate(&args[0], show)?;
+        match name {
+            "sum" | "min" | "max" | "sort" | "has" => {
+                let Value::List(list) = value else {
+                    return Err(ZunoError::new(
+                        args[0].start(),
+                        format!("'{name}' needs a list, but got {}", value.kind()),
+                    ));
+                };
+                let at = args[0].start();
+                if name == "has" {
+                    let item = self.evaluate(&args[1], show)?;
+                    return Ok(Some(Value::Bool(list.items.contains(&item))));
+                }
+                return list_tool(name, &list.items, at).map(Some);
+            }
+            "round" => {
+                let decimals = match args.get(1) {
+                    None => 0,
+                    Some(arg) => decimals(&self.evaluate(arg, show)?, arg.start())?,
+                };
+                let Value::Number(n) = value else {
+                    return Err(ZunoError::new(
+                        args[0].start(),
+                        format!("'round' needs a number, but got {}", value.kind()),
+                    ));
+                };
+                let scale = Number::from_integer(BigInt::from(10u32).pow(decimals));
+                return Ok(Some(Value::Number((n * &scale).round() / scale)));
+            }
+            _ => {}
+        }
         match (name, value) {
             ("text", value) => Ok(Some(Value::Text(value.show()))),
             ("len", Value::Text(t)) => Ok(Some(Value::Number(Number::from_integer(
@@ -875,6 +926,82 @@ impl Interpreter {
             None => format!("'{name}' doesn't exist. Create it first, like: let {name} = 0"),
         };
         ZunoError::new(pos, message)
+    }
+}
+
+/// `sum`, `min`, `max` and `sort` of a list's items. `at` is where the list
+/// is written, for errors.
+fn list_tool(name: &str, items: &[Value], at: Pos) -> Result<Value, ZunoError> {
+    let holds = |kind: &str| {
+        ZunoError::new(
+            at,
+            format!(
+                "'{name}' needs a list of {kind}, but it holds {}",
+                items[0].kinds()
+            ),
+        )
+    };
+    match name {
+        "sum" => {
+            let mut total = Number::zero();
+            for item in items {
+                match item {
+                    Value::Number(n) => total += n,
+                    _ => return Err(holds("numbers")),
+                }
+            }
+            Ok(Value::Number(total))
+        }
+        _ => {
+            if let Some(Value::Bool(_) | Value::List(_)) = items.first() {
+                return Err(holds("numbers or text"));
+            }
+            let mut sorted = items.to_vec();
+            sorted.sort_by(order);
+            match name {
+                "sort" => Ok(Value::List(Rc::new(List::new(sorted)))),
+                _ => {
+                    let pick = if name == "min" {
+                        sorted.first()
+                    } else {
+                        sorted.last()
+                    };
+                    pick.cloned().ok_or_else(|| {
+                        ZunoError::new(at, format!("'{name}' needs a list with at least 1 item"))
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// The order `sort`, `min` and `max` use: numbers smallest first; text A to
+/// Z, ignoring capitals (`"Apple"` before `"banana"`), then capitals first.
+fn order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.cmp(y),
+        (Value::Text(x), Value::Text(y)) => x
+            .to_lowercase()
+            .cmp(&y.to_lowercase())
+            .then_with(|| x.cmp(y)),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// How many decimals `round` keeps: a whole number from 0 to 100.
+fn decimals(value: &Value, pos: Pos) -> Result<u32, ZunoError> {
+    let wrong = || {
+        ZunoError::new(
+            pos,
+            format!("the number of decimals must be a whole number from 0 to {MAX_DECIMALS}"),
+        )
+    };
+    match value {
+        Value::Number(n) if n.is_integer() => match n.to_integer().to_u32() {
+            Some(d) if d <= MAX_DECIMALS => Ok(d),
+            _ => Err(wrong()),
+        },
+        _ => Err(wrong()),
     }
 }
 
@@ -1346,7 +1473,7 @@ print(discount(100))";
 
     #[test]
     fn sum_with_a_loop() {
-        let code = "var sum = 0\nfor i in 1..100 {\n  sum = sum + i\n}\nprint(sum)";
+        let code = "var total = 0\nfor i in 1..100 {\n  total = total + i\n}\nprint(total)";
         assert_eq!(calc(code), "5050");
     }
 
@@ -1937,5 +2064,133 @@ for i in 1..1000 {
         assert!(on_big_stack(move || error(code)).contains("too deep"));
         let code = "var x = [1]\nfor i in 1..198 {\n  x = [x]\n}\nvar z = [[[1]]]\nz[1][1] = x";
         assert!(on_big_stack(move || error(code)).contains("too deep"));
+    }
+
+    // ---- v0.2: more built-ins ----
+
+    #[test]
+    fn sum_min_max() {
+        let code = "let prices = [120, 250, 80]\n";
+        assert_eq!(calc(&format!("{code}sum(prices)")), "450");
+        assert_eq!(calc(&format!("{code}min(prices)")), "80");
+        assert_eq!(calc(&format!("{code}max(prices)")), "250");
+        assert_eq!(calc("sum([0.1, 0.2])"), "0.3");
+        assert_eq!(calc("sum([])"), "0");
+        assert_eq!(calc("min([-1, -5, 2])"), "-5");
+        assert_eq!(calc("max([\"pear\", \"Apple\"])"), "pear");
+        assert_eq!(calc("min([\"b\", \"A\"])"), "A");
+        assert_eq!(
+            error("min([])"),
+            "error at 5: 'min' needs a list with at least 1 item"
+        );
+        assert_eq!(
+            error("max([])"),
+            "error at 5: 'max' needs a list with at least 1 item"
+        );
+        assert_eq!(
+            error("sum([\"a\"])"),
+            "error at 5: 'sum' needs a list of numbers, but it holds text"
+        );
+        assert_eq!(
+            error("max([[1]])"),
+            "error at 5: 'max' needs a list of numbers or text, but it holds lists"
+        );
+        assert_eq!(
+            error("sum(5)"),
+            "error at 5: 'sum' needs a list, but got a number"
+        );
+        assert_eq!(error("sum()"), "error at 1: 'sum' needs 1 value, but got 0");
+    }
+
+    #[test]
+    fn has_an_item() {
+        let code = "let prices = [120, 250, 80]\n";
+        assert_eq!(calc(&format!("{code}has(prices, 250)")), "true");
+        assert_eq!(calc(&format!("{code}has(prices, 251)")), "false");
+        assert_eq!(calc(&format!("{code}has(prices, 500 / 2)")), "true");
+        // A different kind is simply not there.
+        assert_eq!(calc(&format!("{code}has(prices, \"Tisa\")")), "false");
+        assert_eq!(calc("has([], 1)"), "false");
+        assert_eq!(calc("has([[1, 2]], [1, 2])"), "true");
+        assert_eq!(calc("has([\"Sat\"], \"sat\")"), "false");
+        assert_eq!(
+            error("has([1])"),
+            "error at 1: 'has' needs 2 values (a list and an item, like: has(prices, 250)), but got 1"
+        );
+        assert_eq!(
+            error("has(\"Tisa\", \"T\")"),
+            "error at 5: 'has' needs a list, but got text"
+        );
+        assert_eq!(
+            calc("let p = [1]\nif has(p, 1) {\n  print(\"yes\")\n}"),
+            "yes"
+        );
+    }
+
+    #[test]
+    fn sort_gives_back_a_sorted_copy() {
+        // Decision 2: the original stays the same, so `let` lists work too.
+        assert_eq!(
+            calc("let prices = [120, 250, 80]\nprint(sort(prices))\nprint(prices)"),
+            "[80, 120, 250]\n[120, 250, 80]"
+        );
+        assert_eq!(calc("var p = [3, 1, 2]\np = sort(p)\np"), "[1, 2, 3]");
+        assert_eq!(calc("sort([])"), "[]");
+        assert_eq!(
+            calc("sort([1 / 3, 0.3, -1])"),
+            "[-1, 0.3, 0.333333333333333333333333333333…]"
+        );
+        // A to Z, ignoring capitals; the same word with a capital comes first.
+        assert_eq!(
+            calc("sort([\"banana\", \"Apple\", \"cherry\", \"apple\"])"),
+            "[\"Apple\", \"apple\", \"banana\", \"cherry\"]"
+        );
+        // Without ignoring capitals, "Banana" would come before "apple".
+        assert_eq!(
+            calc("sort([\"apple\", \"Banana\"])"),
+            "[\"apple\", \"Banana\"]"
+        );
+        assert_eq!(calc("max([\"pear\", \"Zoo\"])"), "Zoo");
+        assert_eq!(
+            error("sort([true, false])"),
+            "error at 6: 'sort' needs a list of numbers or text, but it holds true/false values"
+        );
+    }
+
+    #[test]
+    fn round_like_at_school() {
+        assert_eq!(calc("round(10 / 3, 2)"), "3.33");
+        assert_eq!(calc("round(3.345, 2)"), "3.35");
+        assert_eq!(calc("round(2.5)"), "3");
+        assert_eq!(calc("round(-2.5)"), "-3");
+        assert_eq!(calc("round(2.4)"), "2");
+        assert_eq!(calc("round(7)"), "7");
+        assert_eq!(calc("round(2 / 3, 0)"), "1");
+        assert_eq!(calc("round(0.125, 2)"), "0.13");
+        assert_eq!(calc("round(1.5, 5)"), "1.5");
+        assert_eq!(calc("round(1 / 3, 100) == round(1 / 3, 100)"), "true");
+        let wrong = "the number of decimals must be a whole number from 0 to 100";
+        assert_eq!(error("round(1, 1.5)"), format!("error at 10: {wrong}"));
+        assert_eq!(error("round(1, -1)"), format!("error at 10: {wrong}"));
+        assert_eq!(error("round(1, 101)"), format!("error at 10: {wrong}"));
+        assert_eq!(error("round(1, \"2\")"), format!("error at 10: {wrong}"));
+        assert_eq!(
+            error("round(\"a\")"),
+            "error at 7: 'round' needs a number, but got text"
+        );
+        assert_eq!(
+            error("round(1, 2, 3)"),
+            "error at 1: 'round' needs 1 or 2 values (a number, and maybe how many decimals, like: round(3.345, 2)), but got 3"
+        );
+    }
+
+    #[test]
+    fn the_new_names_are_built_in() {
+        for name in ["sum", "min", "max", "has", "sort", "round"] {
+            assert_eq!(
+                error(&format!("let {name} = 1")),
+                format!("error at 5: '{name}' is built into Zuno: choose another name")
+            );
+        }
     }
 }

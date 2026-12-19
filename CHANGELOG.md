@@ -17,9 +17,12 @@ All notable changes to Zuno are listed here.
     many items the list has.
   - Lists can go at most 200 levels inside each other.
 
+- **More built-ins:** `sum`, `min`, `max`, `has(list, item)`, `sort(list)` (gives back a sorted
+  copy; text A to Z ignoring capitals), and `round(x)` / `round(x, 2)` (school rounding: 2.5 → 3).
+
 ### Changed
 
-- `add` and `remove` are now built in, so they can't be used as names for variables or
+- `add`, `remove`, `sum`, `min`, `max`, `has`, `sort` and `round` are now built in, so they can't be used as names for variables or
   functions. Using a built-in name now says *'add' is built into Zuno: choose another name*.
 
 ## [0.1.0] - 2026-12-17
