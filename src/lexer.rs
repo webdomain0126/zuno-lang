@@ -69,6 +69,10 @@ pub enum TokenKind {
     LeftBrace,
     /// `}`
     RightBrace,
+    /// `[` (starts a list, or picks an item: `prices[1]`)
+    LeftBracket,
+    /// `]`
+    RightBracket,
     /// `,`
     Comma,
     /// `..` (a range, like `1..5`)
@@ -126,6 +130,8 @@ impl fmt::Display for TokenKind {
             TokenKind::GreaterEqual => write!(f, ">="),
             TokenKind::LeftBrace => write!(f, "{{"),
             TokenKind::RightBrace => write!(f, "}}"),
+            TokenKind::LeftBracket => write!(f, "["),
+            TokenKind::RightBracket => write!(f, "]"),
             TokenKind::Comma => write!(f, ","),
             TokenKind::DotDot => write!(f, ".."),
             TokenKind::Plus => write!(f, "+"),
@@ -273,6 +279,8 @@ pub fn tokenize(text: &str) -> Result<Vec<Token>, ZunoError> {
             ')' => Some(TokenKind::RightParen),
             '{' => Some(TokenKind::LeftBrace),
             '}' => Some(TokenKind::RightBrace),
+            '[' => Some(TokenKind::LeftBracket),
+            ']' => Some(TokenKind::RightBracket),
             ',' => Some(TokenKind::Comma),
             '<' => Some(TokenKind::Less),
             '>' => Some(TokenKind::Greater),
@@ -670,5 +678,30 @@ mod tests {
     fn columns_after_text_count_letters() {
         let tokens = tokenize("\"é\" + 1").unwrap();
         assert_eq!(tokens[1].pos.col, 5);
+    }
+
+    // ---- v0.2: lists ----
+
+    #[test]
+    fn brackets() {
+        assert_eq!(
+            kinds("let p = [1, 2]"),
+            vec![
+                Let,
+                name("p"),
+                Equals,
+                LeftBracket,
+                n("1"),
+                Comma,
+                n("2"),
+                RightBracket
+            ]
+        );
+        assert_eq!(
+            kinds("p[1]"),
+            vec![name("p"), LeftBracket, n("1"), RightBracket]
+        );
+        assert_eq!(LeftBracket.to_string(), "[");
+        assert_eq!(RightBracket.to_string(), "]");
     }
 }

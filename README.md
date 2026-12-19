@@ -97,6 +97,11 @@ zuno> exit
 | `for i in 1..5 { ... }` | count from 1 to 5 (both included) |
 | `fn tax(price) { return price * 0.15 }` | create a function |
 | `tax(200)` | call a function |
+| `let prices = [120, 250, 80]` | a list (one kind of value; `[]` is an empty list) |
+| `prices[1]` | item 1: lists count from 1 |
+| `cart[1] = 100`, `add(cart, 80)`, `remove(cart, 2)` | change a `var` list |
+| `len(prices)` | how many items |
+| `for price in prices { ... }` | once for each item |
 | `// a note` | a comment: Zuno ignores it |
 
 One instruction per line, with no `;`. Blocks use `{ }`, and `else` goes on the same line as
@@ -110,6 +115,8 @@ and `price` are different names.
 - a function only sees its own parameters and variables: what it needs, you give it
 - parameters and `for` counters are fixed, like `let`
 - text and numbers don't mix by accident: `"Total: " + 200` is a mistake; write `"Total: " + text(200)`
+- a list holds one kind of value, and a `let` list can't change at all
+- lists are copied: after `var b = a`, changing `b` never changes `a`
 
 ## Friendly errors
 
@@ -123,7 +130,8 @@ error at line 5, col 7: 'prise' doesn't exist. Did you mean 'price'?
 
 Other examples: `'tax' is fixed (made with let). Use var if it should change.`,
 `'price' already exists`, `division by zero`, `'if' needs true or false, but got a number (5)`,
-`'add' needs 2 values (a, b), but got 1`, and `use 'and' instead of '&&'` for people coming from
+`'plus' needs 2 values (a, b), but got 1`, `lists start at 1 in Zuno: use prices[1] for the first item`,
+`there is no item 10: 'prices' has 3 items`, and `use 'and' instead of '&&'` for people coming from
 other languages. Mistakes in how the code is written are found before anything runs.
 
 ## Exact numbers
@@ -155,8 +163,11 @@ Why Zuno looks the way it does: see [DESIGN.md](DESIGN.md).
 - [x] **V3** `true`/`false`, comparisons, `and`/`or`/`not`, `if`/`else`, `while`, `for`, functions
 - [x] Text: `"Hello"`, joining with `+`, `text()` and `len()`
 - [x] **v0.1** release: downloads for Windows, Linux and macOS
-- [ ] **v0.2**: lists, reading files, better errors
-- [ ] Later: optional types, a faster VM, concurrency
+- [ ] **v0.2** (Feb 2027): lists (done in `main`, not released yet), more built-ins
+- [ ] **v0.3** (Apr 2027): reading and writing files, better errors
+- [ ] **v0.4** (Jun 2027): maps (key → value), modules (`use`)
+- [ ] **v0.5** (Sep 2027): optional types (`let x: number`)
+- [ ] **v1.0** (Dec 2027): a faster engine, a docs website, stable
 
 ## License
 

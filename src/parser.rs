@@ -11,6 +11,8 @@
 //! if total > 100 { ... }       → If      { condition, then, else }
 //! while total < 500 { ... }    → While   { condition, body }
 //! for i in 1..5 { ... }        → For     { name: i, from 1 to 5, body }
+//! for p in prices { ... }      → ForEach { name: p, list: prices, body }
+//! cart[1] = 100                → SetItem { name: cart, item: 1, value: 100 }
 //! fn tax(price) { ... }        → Fn      { name: tax, parameters, body }
 //! return price * 0.15          → Return  { value }
 //! ```
@@ -25,7 +27,8 @@
 //! 5. `+` and `-`
 //! 6. `*` and `/`
 //! 7. a minus in front of a value: `-5`
-//! 8. a number, `true` / `false`, a name, a call `f(1, 2)`, or `( ... )`
+//! 8. a number, `true` / `false`, text, a name, a call `f(1, 2)`, a list
+//!    `[1, 2]`, or `( ... )`; any of them can be followed by `[item]`
 //!
 //! Operators of the same strength go left to right: `10 - 3 - 2` is
 //! `(10 - 3) - 2`.
@@ -123,6 +126,14 @@ pub enum Expr {
         args: Vec<Expr>,
         pos: Pos,
     },
+    /// A list: `[120, 250, 80]`. `pos` is where the `[` is.
+    List { items: Vec<Expr>, pos: Pos },
+    /// One item of a list: `prices[1]`. `pos` is where the `[` is.
+    Item {
+        list: Box<Expr>,
+        index: Box<Expr>,
+        pos: Pos,
+    },
 }
 
 impl Expr {
@@ -135,8 +146,10 @@ impl Expr {
             | Expr::Variable { pos, .. }
             | Expr::Negate { pos, .. }
             | Expr::Not { pos, .. }
-            | Expr::Call { pos, .. } => *pos,
+            | Expr::Call { pos, .. }
+            | Expr::List { pos, .. } => *pos,
             Expr::Binary { left, .. } | Expr::Logic { left, .. } => left.start(),
+            Expr::Item { list, .. } => list.start(),
         }
     }
 }
@@ -162,6 +175,11 @@ impl fmt::Display for Expr {
                 let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
                 write!(f, "{name}({})", args.join(", "))
             }
+            Expr::List { items, .. } => {
+                let items: Vec<String> = items.iter().map(|i| i.to_string()).collect();
+                write!(f, "[{}]", items.join(", "))
+            }
+            Expr::Item { list, index, .. } => write!(f, "{list}[{index}]"),
         }
     }
 }
@@ -190,6 +208,14 @@ pub enum Stmt {
     },
     /// `name = value`: changes a variable made with `var`.
     Assign { name: String, value: Expr, pos: Pos },
+    /// `name[1] = value` (or `name[1][2] = value`): changes one item of a
+    /// list made with `var`. `pos` is where the name is.
+    SetItem {
+        name: String,
+        indexes: Vec<Expr>,
+        value: Expr,
+        pos: Pos,
+    },
     /// `print(value)`: shows a value.
     Print { value: Expr },
     /// Just a value, like `price * 3`. The `zuno>` prompt shows it.
@@ -209,6 +235,14 @@ pub enum Stmt {
         name: String,
         start: Expr,
         end: Expr,
+        body: Vec<Stmt>,
+        pos: Pos,
+    },
+    /// `for name in list { ... }`: runs once for each item of a list.
+    /// `pos` is where the name is.
+    ForEach {
+        name: String,
+        list: Expr,
         body: Vec<Stmt>,
         pos: Pos,
     },
@@ -241,6 +275,18 @@ impl fmt::Display for Stmt {
                 write!(f, "{word} {name} = {value}")
             }
             Stmt::Assign { name, value, .. } => write!(f, "{name} = {value}"),
+            Stmt::SetItem {
+                name,
+                indexes,
+                value,
+                ..
+            } => {
+                write!(f, "{name}")?;
+                for index in indexes {
+                    write!(f, "[{index}]")?;
+                }
+                write!(f, " = {value}")
+            }
             Stmt::Print { value } => write!(f, "print({value})"),
             Stmt::Value { value } => write!(f, "{value}"),
             Stmt::If {
@@ -263,6 +309,9 @@ impl fmt::Display for Stmt {
                 body,
                 ..
             } => write!(f, "for {name} in {start}..{end} {}", block(body)),
+            Stmt::ForEach {
+                name, list, body, ..
+            } => write!(f, "for {name} in {list} {}", block(body)),
             Stmt::Fn(function) => write!(
                 f,
                 "fn {}({}) {}",
@@ -467,9 +516,22 @@ impl Parser<'_> {
                     pos: token.pos,
                 })
             }
-            _ => Ok(Stmt::Value {
-                value: self.expression()?,
-            }),
+            _ => {
+                let value = self.expression()?;
+                if self.peek_is(&TokenKind::Equals)
+                    && let Some((name, indexes, pos)) = item_target(&value)
+                {
+                    self.advance(); // the `=`
+                    let new_value = self.value_after("=")?;
+                    return Ok(Stmt::SetItem {
+                        name,
+                        indexes,
+                        value: new_value,
+                        pos,
+                    });
+                }
+                Ok(Stmt::Value { value })
+            }
         }
     }
 
@@ -558,11 +620,21 @@ impl Parser<'_> {
         let start = self.value_after("in")?;
         match self.peek() {
             Some(t) if t.kind == TokenKind::DotDot => self.advance(),
+            // `for price in prices { ... }`: one round for each item.
+            Some(t) if t.kind == TokenKind::LeftBrace => {
+                let body = self.block()?;
+                return Ok(Stmt::ForEach {
+                    name,
+                    list: start,
+                    body,
+                    pos,
+                });
+            }
             other => {
                 let pos = other.map_or(self.end_pos(), |t| t.pos);
                 return Err(ZunoError::new(
                     pos,
-                    "expected '..' between the start and the end, like: 1..5",
+                    "expected '..' between the start and the end (like: 1..5), or a list (like: for p in prices)",
                 ));
             }
         }
@@ -757,6 +829,7 @@ impl Parser<'_> {
             TokenKind::RightBrace if self.blocks > 0 => return Ok(()),
             TokenKind::RightBrace => "unexpected '}'".to_string(),
             TokenKind::RightParen => "unexpected ')'".to_string(),
+            TokenKind::RightBracket => "unexpected ']'".to_string(),
             TokenKind::Equals => "'=' can only come after a name, like: total = 5".to_string(),
             TokenKind::LeftBrace => {
                 "unexpected '{': a block must follow if, else, while, for or fn".to_string()
@@ -923,8 +996,90 @@ impl Parser<'_> {
         self.primary()
     }
 
-    /// Rule 8 (strongest): a number, true/false, a name, a call, or `( ... )`.
+    /// Rule 8 (strongest): a value, then maybe `[item]` after it, any
+    /// number of times: `grid[1][2]`.
     fn primary(&mut self) -> Result<Expr, ZunoError> {
+        let mut value = self.atom()?;
+        while let Some(open) = self
+            .peek()
+            .filter(|t| t.kind == TokenKind::LeftBracket)
+            .cloned()
+        {
+            self.advance();
+            self.enter(open.pos)?;
+            let index = self.item_index(&open);
+            self.depth -= 1;
+            value = Expr::Item {
+                list: Box::new(value),
+                index: Box::new(index?),
+                pos: open.pos,
+            };
+        }
+        Ok(value)
+    }
+
+    /// The position inside `[ ]`, after the `[`.
+    fn item_index(&mut self, open: &Token) -> Result<Expr, ZunoError> {
+        if self.peek_is(&TokenKind::RightBracket) {
+            return Err(ZunoError::new(
+                open.pos,
+                "expected an item number inside '[ ]', like: prices[1]",
+            ));
+        }
+        let index = self.expression()?;
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::RightBracket => {
+                self.advance();
+                Ok(index)
+            }
+            Some(t) => Err(ZunoError::new(
+                t.pos,
+                format!("expected ']', found '{}'", t.kind),
+            )),
+            None => Err(ZunoError::new(open.pos, "this '[' is never closed")),
+        }
+    }
+
+    /// A list: `[1, 2, 3]` or `[]`. The next token must be `[`.
+    fn list(&mut self) -> Result<Expr, ZunoError> {
+        let open = self.peek().cloned().expect("callers check for '['");
+        self.advance();
+        self.enter(open.pos)?;
+        let result = self.list_items(&open);
+        self.depth -= 1;
+        Ok(Expr::List {
+            items: result?,
+            pos: open.pos,
+        })
+    }
+
+    fn list_items(&mut self, open: &Token) -> Result<Vec<Expr>, ZunoError> {
+        let mut items = Vec::new();
+        if self.peek_is(&TokenKind::RightBracket) {
+            self.advance();
+            return Ok(items);
+        }
+        loop {
+            items.push(self.expression()?);
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::Comma => self.advance(),
+                Some(t) if t.kind == TokenKind::RightBracket => {
+                    self.advance();
+                    return Ok(items);
+                }
+                Some(t) => {
+                    return Err(ZunoError::new(
+                        t.pos,
+                        format!("expected ',' or ']', found '{}'", t.kind),
+                    ));
+                }
+                None => return Err(ZunoError::new(open.pos, "this '[' is never closed")),
+            }
+        }
+    }
+
+    /// A number, true/false, text, a name, a call, a list, or `( ... )`.
+    fn atom(&mut self) -> Result<Expr, ZunoError> {
         let Some(token) = self.peek().cloned() else {
             // The line ended where a value was needed.
             return Err(match self.previous() {
@@ -974,6 +1129,7 @@ impl Parser<'_> {
                 })
             }
             TokenKind::LeftParen => self.bracketed(),
+            TokenKind::LeftBracket => self.list(),
             TokenKind::RightParen
                 if self.previous().is_none_or(|t| t.kind == TokenKind::Newline) =>
             {
@@ -1064,12 +1220,30 @@ impl Parser<'_> {
             return Err(ZunoError::new(
                 pos,
                 format!(
-                    "too deep: more than {MAX_DEPTH} brackets, minus signs or blocks inside each other"
+                    "too deep: more than {MAX_DEPTH} brackets, minus signs, lists or blocks inside each other"
                 ),
             ));
         }
         self.depth += 1;
         Ok(())
+    }
+}
+
+/// If a value is `name[1]` (or `name[1][2]`...), gives back the name, the
+/// item numbers and where the name is, so `name[1] = 5` can change it.
+fn item_target(value: &Expr) -> Option<(String, Vec<Expr>, Pos)> {
+    let mut indexes = Vec::new();
+    let mut current = value;
+    while let Expr::Item { list, index, .. } = current {
+        indexes.push((**index).clone());
+        current = list;
+    }
+    match current {
+        Expr::Variable { name, pos } if !indexes.is_empty() => {
+            indexes.reverse();
+            Some((name.clone(), indexes, *pos))
+        }
+        _ => None,
     }
 }
 
@@ -1290,8 +1464,8 @@ mod tests {
             "expected 'in' after 'i', like: for i in 1..5"
         );
         assert_eq!(
-            error("for i in 1 { }").message,
-            "expected '..' between the start and the end, like: 1..5"
+            error("for i in 1 5 { }").message,
+            "expected '..' between the start and the end (like: 1..5), or a list (like: for p in prices)"
         );
         assert_eq!(
             error("for i in 1.. { }").message,
@@ -1361,6 +1535,11 @@ mod tests {
         assert!(error(&nots).message.starts_with("too deep"));
         let blocks = format!("{}{}", "if true {\n".repeat(300), "}\n".repeat(300));
         assert!(error(&blocks).message.starts_with("too deep"));
+        let lists = format!("{}1{}", "[".repeat(300), "]".repeat(300));
+        assert!(error(&lists).message.starts_with("too deep"));
+        // `p[1][1]...` is like `1 + 1 + ...`: long, but not deep.
+        let items = format!("p{}", "[1]".repeat(300));
+        assert!(parse(&tokenize(&items).unwrap()).is_ok());
         let ok = format!("{}1{}", "(".repeat(50), ")".repeat(50));
         assert_eq!(show(&ok), "1");
     }
@@ -1385,5 +1564,61 @@ mod tests {
             "print((\"Hello, \" + name))"
         );
         assert_eq!(show("len(\"abc\") == 3"), "(len(\"abc\") == 3)");
+    }
+
+    // ---- v0.2: lists ----
+
+    #[test]
+    fn lists_and_items() {
+        assert_eq!(show("[1, 2 + 3]"), "[1, (2 + 3)]");
+        assert_eq!(show("[]"), "[]");
+        assert_eq!(show("[[1], [2]]"), "[[1], [2]]");
+        assert_eq!(show("prices[1]"), "prices[1]");
+        assert_eq!(show("grid[1][2]"), "grid[1][2]");
+        assert_eq!(show("prices[i + 1] * 2"), "(prices[(i + 1)] * 2)");
+        assert_eq!(show("-prices[1]"), "(-prices[1])");
+        assert_eq!(show("f(1)[2]"), "f(1)[2]");
+        assert_eq!(show("let p = [1, 2]"), "let p = [1, 2]");
+    }
+
+    #[test]
+    fn changing_an_item() {
+        assert_eq!(show("cart[1] = 100"), "cart[1] = 100");
+        assert_eq!(show("grid[1][2] = x + 1"), "grid[1][2] = (x + 1)");
+        assert_eq!(
+            error("[1][1] = 5").message,
+            "'=' can only come after a name, like: total = 5"
+        );
+        assert_eq!(error("cart[1] =").message, "expected a value after '='");
+    }
+
+    #[test]
+    fn for_each() {
+        assert_eq!(
+            show("for p in prices {\n  print(p)\n}"),
+            "for p in prices { print(p) }"
+        );
+        assert_eq!(show("for p in [1, 2] {\n}"), "for p in [1, 2] { }");
+    }
+
+    #[test]
+    fn list_mistakes() {
+        let e = error("let p = [1, 2");
+        assert_eq!(
+            (e.pos.col, e.message.as_str()),
+            (9, "this '[' is never closed")
+        );
+        assert_eq!(error("[1 2]").message, "expected ',' or ']', found '2'");
+        assert_eq!(
+            error("[1,]").message,
+            "expected a number or a name, found ']'"
+        );
+        assert_eq!(
+            error("p[]").message,
+            "expected an item number inside '[ ]', like: prices[1]"
+        );
+        assert_eq!(error("p[1)").message, "expected ']', found ')'");
+        assert_eq!(error("p[1").message, "this '[' is never closed");
+        assert_eq!(error("1 ]").message, "unexpected ']'");
     }
 }

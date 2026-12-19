@@ -2,6 +2,26 @@
 
 All notable changes to Zuno are listed here.
 
+## [Unreleased]
+
+### Added
+
+- **Lists:** `[120, 250, 80]`, counting from 1: `prices[1]` is the first item.
+  - `let` lists are fully fixed; `var` lists can change: `cart[1] = 100`, `add(cart, 80)`,
+    `remove(cart, 2)`.
+  - `len(list)` counts the items.
+  - `for price in prices { ... }` runs once for each item.
+  - A list holds one kind of value; lists inside lists work: `grid[2][1]`.
+  - Lists are copied: after `var b = a`, changing `b` never changes `a`.
+  - Friendly errors: `prices[0]` explains that lists start at 1, and a missing item says how
+    many items the list has.
+  - Lists can go at most 200 levels inside each other.
+
+### Changed
+
+- `add` and `remove` are now built in, so they can't be used as names for variables or
+  functions. Using a built-in name now says *'add' is built into Zuno: choose another name*.
+
 ## [0.1.0] - 2026-12-17
 
 The first release of Zuno, a small, friendly programming language written in Rust.

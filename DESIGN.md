@@ -90,6 +90,39 @@ cannot be created again (no hidden "shadowing"), so one name always means one th
 - `len(text)` counts letters, not bytes: `len("ঢাকা")` is 4.
 - `text` and `len` are built in, so they cannot be used as names.
 
+## Lists
+
+Decided together in v0.2:
+
+1. **Lists count from 1**: `prices[1]` is the first item. People count from 1, and so does
+   `for i in 1..5`, so the language stays consistent. Programmers used to 0 get a friendly
+   hint: `prices[0]` says *lists start at 1 in Zuno: use prices[1] for the first item*.
+2. **`let` and `var` work the same as always.** A `let` list can't change at all: no
+   changing items, no adding, no removing. A `var` list can do all three.
+3. **Function style for list tools**: `add(cart, 80)`, `remove(cart, 2)`, `len(cart)`, like
+   `len("Tisa")` already was. No new dot syntax to learn. `add` and `remove` give back
+   nothing, so `print(add(cart, 1))` is a mistake with a clear message.
+4. **`for price in prices { }`** runs once for each item. It is the same `for ... in` as
+   `1..5`. The loop uses the list as it was when the loop started, so adding to the list
+   inside the loop doesn't make the loop run longer.
+5. **One kind of value per list**: `[120, "Tisa"]` is a mistake. Then `total + price` can
+   never break halfway through a list, and it is ready for optional types later (`list of
+   number`). An empty list `[]` takes its kind from its first `add`. Lists inside a list may
+   have different lengths and kinds: `[[1], ["a"]]` is fine.
+6. **Lists are copied**: after `var b = a`, changing `b` never changes `a`. Sharing (like
+   Python) would break the `let` promise: a fixed list could change through another name.
+   Inside, Zuno only makes the copy when one of them really changes, so copying is cheap.
+
+Other details:
+
+- A missing item is an error, never a silent "nothing": *there is no item 10: 'prices' has
+  3 items*. A silent wrong answer hides the bug.
+- Item numbers must be whole numbers: `prices[1.5]` is a mistake.
+- `add` and `remove` are built in, like `text` and `len`, so they can't be used as names.
+- Text inside a list is shown with its quotes, `["Sat", "Sun"]`, so the items are easy to
+  see. Text on its own is still shown without quotes.
+- Lists can't be joined with `+` or compared with `<` yet; `==` and `!=` compare items.
+
 ## Errors
 
 - Positions count from 1 (line 1, column 1), because people count from 1.
@@ -105,6 +138,8 @@ Zuno never crashes on strange input; it explains instead:
 
 - at most 200 brackets, minus signs or blocks inside each other
 - at most 10,000 numbers, names and symbols on one line
+- lists at most 200 levels inside each other (`[[[...]]]`), so a loop like `x = [x]` stops
+  with an error instead of crashing. Each list remembers its own depth, so the check is quick.
 - at most 1,000 function calls inside each other ("does a function keep calling itself
   forever?"), and at most 20,000 steps inside each other in total
 - Zuno runs on a thread with a 512 MB stack reservation, because Windows gives programs only

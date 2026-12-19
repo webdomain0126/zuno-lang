@@ -9,15 +9,20 @@
 //!   functions), never the variables of the code that calls it. What it
 //!   needs, you give it.
 //!
+//! - Lists hold one kind of value, count from 1, and are copied: after
+//!   `var b = a`, changing `b` never changes `a`. (Inside, the copy is only
+//!   made when one of them really changes, so copying is cheap.)
+//!
 //! Values are trees, calculated from the bottom up. All numbers are exact
 //! (see `number.rs`), so nothing is ever rounded.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use num_traits::{One, Zero};
+use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::error::{Pos, ZunoError};
+use crate::lexer::quoted;
 use crate::number::{self, Number};
 use crate::parser::{BinaryOp, Expr, Function, LogicOp, Stmt};
 
@@ -27,16 +32,67 @@ pub enum Value {
     Number(Number),
     Bool(bool),
     Text(String),
+    /// A list. Shared inside until one copy changes (`Rc::make_mut`).
+    List(Rc<List>),
+}
+
+/// The items of a list, and how deep lists go inside it (`[1]` is 1 deep,
+/// `[[1]]` is 2 deep), so the depth can be checked without looking inside.
+#[derive(Debug, Clone)]
+pub struct List {
+    items: Vec<Value>,
+    depth: usize,
+}
+
+impl PartialEq for List {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+    }
+}
+
+impl List {
+    fn new(items: Vec<Value>) -> Self {
+        let depth = 1 + items.iter().map(Value::depth).max().unwrap_or(0);
+        List { items, depth }
+    }
+
+    /// Works out the depth again after the items changed.
+    fn update_depth(&mut self) {
+        self.depth = 1 + self.items.iter().map(Value::depth).max().unwrap_or(0);
+    }
+}
+
+/// How deep lists may go inside each other, so a loop like
+/// `x = [x]` cannot crash Zuno.
+pub const MAX_LIST_DEPTH: usize = 200;
+
+fn too_deep(pos: Pos) -> ZunoError {
+    ZunoError::new(
+        pos,
+        format!("too deep: lists can go at most {MAX_LIST_DEPTH} levels inside each other"),
+    )
 }
 
 impl Value {
     /// How the value is shown: `7`, `2.5`, `true`, `Hello` (text without
-    /// its quotes).
+    /// its quotes), `[1, 2, 3]`, `["Sat", "Sun"]` (text in a list keeps
+    /// its quotes, so the items are easy to see).
     pub fn show(&self) -> String {
         match self {
             Value::Number(n) => number::format(n),
             Value::Bool(b) => b.to_string(),
             Value::Text(t) => t.clone(),
+            Value::List(list) => {
+                let items: Vec<String> = list
+                    .items
+                    .iter()
+                    .map(|item| match item {
+                        Value::Text(t) => quoted(t),
+                        other => other.show(),
+                    })
+                    .collect();
+                format!("[{}]", items.join(", "))
+            }
         }
     }
 
@@ -46,7 +102,32 @@ impl Value {
             Value::Number(_) => "a number",
             Value::Bool(_) => "true/false",
             Value::Text(_) => "text",
+            Value::List(_) => "a list",
         }
+    }
+
+    /// The same, for many: what a list holds.
+    fn kinds(&self) -> &'static str {
+        match self {
+            Value::Number(_) => "numbers",
+            Value::Bool(_) => "true/false values",
+            Value::Text(_) => "text",
+            Value::List(_) => "lists",
+        }
+    }
+
+    /// How deep lists go inside this value: 0 for a number, true/false or
+    /// text.
+    fn depth(&self) -> usize {
+        match self {
+            Value::List(list) => list.depth,
+            _ => 0,
+        }
+    }
+
+    /// Are both values the same kind (number, true/false, text, list)?
+    fn same_kind(&self, other: &Value) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 }
 
@@ -67,9 +148,11 @@ enum Flow {
     Return(Option<Value>),
 }
 
-/// Functions built into Zuno: `text(5)` turns a value into text, and
-/// `len("Tisa")` counts the letters in a text.
-pub const BUILT_IN: [&str; 2] = ["text", "len"];
+/// Functions built into Zuno: `text(5)` turns a value into text,
+/// `len("Tisa")` counts the letters in a text (or the items in a list),
+/// `add(cart, 80)` adds an item to the end of a list, and
+/// `remove(cart, 2)` removes item number 2.
+pub const BUILT_IN: [&str; 4] = ["text", "len", "add", "remove"];
 
 /// The deepest that function calls may go inside each other.
 pub const MAX_CALLS: usize = 1_000;
@@ -131,6 +214,9 @@ impl Interpreter {
     /// Adds a function. Used for every `fn` in a file before anything runs,
     /// so a function can be used above the place where it is written.
     pub fn define(&mut self, function: &Rc<Function>) -> Result<(), ZunoError> {
+        if BUILT_IN.contains(&function.name.as_str()) {
+            return Err(built_in_name(&function.name, function.pos));
+        }
         if self.is_known(&function.name) {
             return Err(ZunoError::new(
                 function.pos,
@@ -152,6 +238,9 @@ impl Interpreter {
                 value,
                 pos,
             } => {
+                if BUILT_IN.contains(&name.as_str()) {
+                    return Err(built_in_name(name, *pos));
+                }
                 if self.is_known(name) {
                     return Err(ZunoError::new(*pos, format!("'{name}' already exists")));
                 }
@@ -161,22 +250,28 @@ impl Interpreter {
             }
 
             Stmt::Assign { name, value, pos } => {
-                match self.find(name) {
-                    None => return Err(self.unknown_name(name, *pos)),
-                    Some(v) if !v.can_change => {
-                        return Err(ZunoError::new(
-                            *pos,
-                            format!(
-                                "'{name}' is fixed (made with let). Use var if it should change."
-                            ),
-                        ));
-                    }
-                    Some(_) => {}
-                }
+                self.changeable(name, *pos)?;
                 let value = self.evaluate(value, show)?;
                 if let Some(variable) = self.find_mut(name) {
                     variable.value = value;
                 }
+                Ok(Flow::Next)
+            }
+
+            Stmt::SetItem {
+                name,
+                indexes,
+                value,
+                pos,
+            } => {
+                self.changeable(name, *pos)?;
+                let mut numbers = Vec::new();
+                for index in indexes {
+                    numbers.push((self.evaluate(index, show)?, index.start()));
+                }
+                let value = self.evaluate(value, show)?;
+                let variable = self.find_mut(name).expect("checked by changeable");
+                set_item(&mut variable.value, name, &numbers, value)?;
                 Ok(Flow::Next)
             }
 
@@ -252,6 +347,48 @@ impl Interpreter {
                         return Ok(Flow::Return(value));
                     }
                     i += Number::one();
+                }
+                Ok(Flow::Next)
+            }
+
+            Stmt::ForEach {
+                name,
+                list,
+                body,
+                pos,
+            } => {
+                if self.is_known(name) {
+                    return Err(ZunoError::new(*pos, format!("'{name}' already exists")));
+                }
+                // The rounds use the list as it is now: changing the list
+                // inside the loop does not change the rounds.
+                let items = match self.evaluate(list, show)? {
+                    Value::List(items) => items,
+                    other => {
+                        return Err(ZunoError::new(
+                            list.start(),
+                            format!(
+                                "'for ... in' needs a list (like: for p in prices) or a range (like: 1..5), but got {}",
+                                other.kind()
+                            ),
+                        ));
+                    }
+                };
+                for item in items.items.iter() {
+                    let mut scope = Scope::new();
+                    scope.insert(
+                        name.clone(),
+                        Variable {
+                            value: item.clone(),
+                            can_change: false,
+                        },
+                    );
+                    self.scopes.push(scope);
+                    let flow = self.block(body, show);
+                    self.scopes.pop();
+                    if let Flow::Return(value) = flow? {
+                        return Ok(Flow::Return(value));
+                    }
                 }
                 Ok(Flow::Next)
             }
@@ -406,11 +543,55 @@ impl Interpreter {
 
             Expr::Call { name, args, pos } => match self.call(name, args, *pos, show)? {
                 Some(value) => Ok(value),
+                None if BUILT_IN.contains(&name.as_str()) => Err(ZunoError::new(
+                    *pos,
+                    format!(
+                        "'{name}' changes a list and gives back nothing: use it on its own line"
+                    ),
+                )),
                 None => Err(ZunoError::new(
                     *pos,
                     format!("'{name}' did not give back a value (it needs: return ...)"),
                 )),
             },
+
+            Expr::List { items, .. } => {
+                let mut values: Vec<Value> = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    let value = self.evaluate(item, show)?;
+                    if let Some(first) = values.first()
+                        && !first.same_kind(&value)
+                    {
+                        return Err(ZunoError::new(
+                            item.start(),
+                            format!(
+                                "a list holds one kind of value: item 1 is {}, but item {} is {}",
+                                first.kind(),
+                                i + 1,
+                                value.kind()
+                            ),
+                        ));
+                    }
+                    if value.depth() >= MAX_LIST_DEPTH {
+                        return Err(too_deep(item.start()));
+                    }
+                    values.push(value);
+                }
+                Ok(Value::List(Rc::new(List::new(values))))
+            }
+
+            Expr::Item { list, index, pos } => {
+                let index_value = self.evaluate(index, show)?;
+                let label = list_label(list);
+                // `prices[1]`: look at the variable without copying it.
+                if let Expr::Variable { name, .. } = list.as_ref()
+                    && let Some(variable) = self.find(name)
+                {
+                    return item(&variable.value, &label, &index_value, index.start(), *pos);
+                }
+                let value = self.evaluate(list, show)?;
+                item(&value, &label, &index_value, index.start(), *pos)
+            }
         }
     }
 
@@ -446,7 +627,7 @@ impl Interpreter {
         show: &mut dyn FnMut(&str),
     ) -> Result<Option<Value>, ZunoError> {
         if BUILT_IN.contains(&name) {
-            return self.built_in(name, args, pos, show).map(Some);
+            return self.built_in(name, args, pos, show);
         }
         let Some(function) = self.functions.get(name).cloned() else {
             if self.find(name).is_some() {
@@ -515,30 +696,126 @@ impl Interpreter {
         }
     }
 
-    /// `text(value)` and `len(text)`.
+    /// `text(value)`, `len(text or list)`, `add(list, item)` and
+    /// `remove(list, number)`. `add` and `remove` give back nothing.
     fn built_in(
         &mut self,
         name: &str,
         args: &[Expr],
         pos: Pos,
         show: &mut dyn FnMut(&str),
-    ) -> Result<Value, ZunoError> {
-        if args.len() != 1 {
+    ) -> Result<Option<Value>, ZunoError> {
+        let needs = match name {
+            "add" | "remove" => 2,
+            _ => 1,
+        };
+        if args.len() != needs {
+            let example = match name {
+                "add" => " (a list and an item, like: add(cart, 80))",
+                "remove" => " (a list and an item number, like: remove(cart, 2))",
+                _ => "",
+            };
+            let word = if needs == 1 { "value" } else { "values" };
             return Err(ZunoError::new(
                 pos,
-                format!("'{name}' needs 1 value, but got {}", args.len()),
+                format!(
+                    "'{name}' needs {needs} {word}{example}, but got {}",
+                    args.len()
+                ),
             ));
         }
+
+        if name == "add" || name == "remove" {
+            return self.change_list(name, args, show).map(|_| None);
+        }
+
         let value = self.evaluate(&args[0], show)?;
         match (name, value) {
-            ("text", value) => Ok(Value::Text(value.show())),
-            ("len", Value::Text(t)) => Ok(Value::Number(Number::from_integer(
+            ("text", value) => Ok(Some(Value::Text(value.show()))),
+            ("len", Value::Text(t)) => Ok(Some(Value::Number(Number::from_integer(
                 t.chars().count().into(),
-            ))),
+            )))),
+            ("len", Value::List(list)) => Ok(Some(Value::Number(Number::from_integer(
+                list.items.len().into(),
+            )))),
             (_, other) => Err(ZunoError::new(
                 args[0].start(),
-                format!("'{name}' needs text, but got {}", other.kind()),
+                format!("'{name}' needs text or a list, but got {}", other.kind()),
             )),
+        }
+    }
+
+    /// `add(cart, 80)` and `remove(cart, 2)`: the first value must be the
+    /// name of a list made with `var`.
+    fn change_list(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        show: &mut dyn FnMut(&str),
+    ) -> Result<(), ZunoError> {
+        let Expr::Variable {
+            name: list_name,
+            pos: list_pos,
+        } = &args[0]
+        else {
+            return Err(ZunoError::new(
+                args[0].start(),
+                format!(
+                    "'{name}' needs the name of a list first, like: {name}(cart, {})",
+                    if name == "add" { "80" } else { "2" }
+                ),
+            ));
+        };
+        self.changeable(list_name, *list_pos)?;
+        let second = self.evaluate(&args[1], show)?;
+        let variable = self.find_mut(list_name).expect("checked by changeable");
+        let Value::List(list) = &mut variable.value else {
+            return Err(ZunoError::new(
+                *list_pos,
+                format!(
+                    "'{name}' needs a list, but '{list_name}' is {}",
+                    variable.value.kind()
+                ),
+            ));
+        };
+        if name == "add" {
+            if let Some(first) = list.items.first()
+                && !first.same_kind(&second)
+            {
+                return Err(ZunoError::new(
+                    args[1].start(),
+                    format!(
+                        "'{list_name}' holds {}, so it can't take {} (a list holds one kind of value)",
+                        first.kinds(),
+                        second.kind()
+                    ),
+                ));
+            }
+            if second.depth() >= MAX_LIST_DEPTH {
+                return Err(too_deep(args[1].start()));
+            }
+            let list = Rc::make_mut(list);
+            list.depth = list.depth.max(1 + second.depth());
+            list.items.push(second);
+        } else {
+            let label = format!("'{list_name}'");
+            let at = position(&second, list.items.len(), &label, args[1].start())?;
+            let list = Rc::make_mut(list);
+            list.items.remove(at);
+            list.update_depth();
+        }
+        Ok(())
+    }
+
+    /// A variable that exists and may change (made with `var`).
+    fn changeable(&self, name: &str, pos: Pos) -> Result<(), ZunoError> {
+        match self.find(name) {
+            None => Err(self.unknown_name(name, pos)),
+            Some(v) if !v.can_change => Err(ZunoError::new(
+                pos,
+                format!("'{name}' is fixed (made with let). Use var if it should change."),
+            )),
+            Some(_) => Ok(()),
         }
     }
 
@@ -599,6 +876,134 @@ impl Interpreter {
         };
         ZunoError::new(pos, message)
     }
+}
+
+/// The error for using a built-in name like `add` for something else.
+fn built_in_name(name: &str, pos: Pos) -> ZunoError {
+    ZunoError::new(
+        pos,
+        format!("'{name}' is built into Zuno: choose another name"),
+    )
+}
+
+/// How a list is named in error messages: `'prices'`, or `the list`.
+fn list_label(list: &Expr) -> String {
+    match list {
+        Expr::Variable { name, .. } => format!("'{name}'"),
+        _ => "the list".to_string(),
+    }
+}
+
+/// Turns a Zuno item number (counting from 1) into a place in the list
+/// (counting from 0), or explains why there is no such item.
+fn position(index: &Value, len: usize, label: &str, pos: Pos) -> Result<usize, ZunoError> {
+    let Value::Number(n) = index else {
+        return Err(ZunoError::new(
+            pos,
+            format!("an item number must be a number, but got {}", index.kind()),
+        ));
+    };
+    if !n.is_integer() {
+        return Err(ZunoError::new(
+            pos,
+            format!(
+                "an item number must be a whole number, but got {}",
+                number::format(n)
+            ),
+        ));
+    }
+    if n.is_zero() {
+        let example = if label == "the list" {
+            "list[1]".to_string()
+        } else {
+            format!("{}[1]", label.trim_matches('\''))
+        };
+        return Err(ZunoError::new(
+            pos,
+            format!("lists start at 1 in Zuno: use {example} for the first item"),
+        ));
+    }
+    let word = if len == 1 { "item" } else { "items" };
+    let missing = || {
+        ZunoError::new(
+            pos,
+            format!(
+                "there is no item {}: {label} has {len} {word}",
+                number::format(n)
+            ),
+        )
+    };
+    if n.is_negative() {
+        return Err(missing());
+    }
+    match n.to_integer().to_usize() {
+        Some(i) if i <= len => Ok(i - 1),
+        _ => Err(missing()),
+    }
+}
+
+/// `list[index]`: one item of a list.
+fn item(
+    list: &Value,
+    label: &str,
+    index: &Value,
+    index_pos: Pos,
+    pos: Pos,
+) -> Result<Value, ZunoError> {
+    let Value::List(list) = list else {
+        let what = if label == "the list" { "this" } else { label };
+        return Err(ZunoError::new(
+            pos,
+            format!(
+                "'[ ]' picks an item from a list, but {what} is {}",
+                list.kind()
+            ),
+        ));
+    };
+    let at = position(index, list.items.len(), label, index_pos)?;
+    Ok(list.items[at].clone())
+}
+
+/// `name[1][2] = value`: changes one item, deep inside if needed. The new
+/// item must be the same kind as the old one (a list holds one kind).
+fn set_item(
+    target: &mut Value,
+    name: &str,
+    indexes: &[(Value, Pos)],
+    value: Value,
+) -> Result<(), ZunoError> {
+    let label = format!("'{name}'");
+    let Some(((index, index_pos), rest)) = indexes.split_first() else {
+        *target = value;
+        return Ok(());
+    };
+    let kind = target.kind();
+    let Value::List(list) = target else {
+        return Err(ZunoError::new(
+            *index_pos,
+            format!("'[ ]' picks an item from a list, but {label} is {kind}"),
+        ));
+    };
+    let at = position(index, list.items.len(), &label, *index_pos)?;
+    let items = &list.items;
+    if rest.is_empty() && !items[at].same_kind(&value) {
+        return Err(ZunoError::new(
+            *index_pos,
+            format!(
+                "{label} holds {}, so this item can't become {} (a list holds one kind of value)",
+                items[at].kinds(),
+                value.kind()
+            ),
+        ));
+    }
+    // The whole list must stay within the depth limit.
+    if indexes.len() + value.depth() > MAX_LIST_DEPTH {
+        return Err(too_deep(*index_pos));
+    }
+    let list = Rc::make_mut(list);
+    set_item(&mut list.items[at], name, rest, value)?;
+    list.update_depth();
+    Ok(())
 }
 
 /// Calculations and comparisons between two values.
@@ -963,13 +1368,13 @@ print(discount(100))";
     #[test]
     fn several_parameters_and_calls_inside_calls() {
         let code = "\
-fn add(a, b) {
+fn plus(a, b) {
     return a + b
 }
 fn square(x) {
     return x * x
 }
-print(square(add(1, 2)))";
+print(square(plus(1, 2)))";
         assert_eq!(calc(code), "9");
     }
 
@@ -1047,10 +1452,10 @@ Price"
         );
         assert!(
             error(
-                "let add = 1
-ad"
+                "let plus = 1
+plu"
             )
-            .contains("Did you mean 'add'?")
+            .contains("Did you mean 'plus'?")
         );
     }
 
@@ -1061,14 +1466,14 @@ ad"
 
     #[test]
     fn calling_mistakes() {
-        let code = "fn add(a, b) {\n  return a + b\n}\n";
+        let code = "fn plus(a, b) {\n  return a + b\n}\n";
         assert_eq!(
-            error(&format!("{code}add(1)")),
-            "error at 1: 'add' needs 2 values (a, b), but got 1"
+            error(&format!("{code}plus(1)")),
+            "error at 1: 'plus' needs 2 values (a, b), but got 1"
         );
         assert_eq!(
-            error(&format!("{code}print(ad(1, 2))")),
-            "error at 7: 'ad' doesn't exist. Did you mean 'add'?"
+            error(&format!("{code}print(plu(1, 2))")),
+            "error at 7: 'plu' doesn't exist. Did you mean 'plus'?"
         );
         assert_eq!(
             error("nope()"),
@@ -1079,16 +1484,16 @@ ad"
             "error at 1: 'x' is a variable, not a function"
         );
         assert_eq!(
-            error(&format!("{code}print(add)")),
-            "error at 7: 'add' is a function: call it with brackets, like add(...)"
+            error(&format!("{code}print(plus)")),
+            "error at 7: 'plus' is a function: call it with brackets, like plus(...)"
         );
         assert_eq!(
-            error(&format!("{code}let add = 1")),
-            "error at 5: 'add' already exists"
+            error(&format!("{code}let plus = 1")),
+            "error at 5: 'plus' already exists"
         );
         assert_eq!(
-            error(&format!("{code}fn add(x) {{\n}}")),
-            "error at 4: 'add' already exists"
+            error(&format!("{code}fn plus(x) {{\n}}")),
+            "error at 4: 'plus' already exists"
         );
     }
 
@@ -1190,7 +1595,7 @@ ad"
         assert_eq!(calc("len(\"ঢাকা\")"), "4"); // letters, not bytes
         assert_eq!(
             error("len(5)"),
-            "error at 5: 'len' needs text, but got a number"
+            "error at 5: 'len' needs text or a list, but got a number"
         );
         assert_eq!(
             error("len(\"a\", \"b\")"),
@@ -1206,8 +1611,14 @@ ad"
 
     #[test]
     fn built_in_names_are_taken() {
-        assert_eq!(error("let text = 1"), "error at 5: 'text' already exists");
-        assert_eq!(error("fn len(x) {\n}"), "error at 4: 'len' already exists");
+        assert_eq!(
+            error("let text = 1"),
+            "error at 5: 'text' is built into Zuno: choose another name"
+        );
+        assert_eq!(
+            error("fn len(x) {\n}"),
+            "error at 4: 'len' is built into Zuno: choose another name"
+        );
         assert_eq!(
             error("print(lne(\"a\"))"),
             "error at 7: 'lne' doesn't exist. Did you mean 'len'?"
@@ -1228,5 +1639,303 @@ for i in 1..2 {
             run(code).unwrap(),
             vec!["Hello, student 1!", "Hello, student 2!"]
         );
+    }
+
+    // ---- v0.2: lists ----
+
+    #[test]
+    fn lists_are_shown_and_counted() {
+        assert_eq!(calc("[120, 250, 80]"), "[120, 250, 80]");
+        assert_eq!(calc("[]"), "[]");
+        assert_eq!(calc("[\"Sat\", \"Sun\"]"), "[\"Sat\", \"Sun\"]");
+        assert_eq!(calc("[0.1 + 0.2, 1 / 3 * 3]"), "[0.3, 1]");
+        assert_eq!(calc("[[1, 2], [3]]"), "[[1, 2], [3]]");
+        assert_eq!(calc("len([1, 2, 3])"), "3");
+        assert_eq!(calc("len([])"), "0");
+        assert_eq!(calc("text([1, 2])"), "[1, 2]");
+        assert_eq!(calc("print([true, false])"), "[true, false]");
+    }
+
+    #[test]
+    fn items_count_from_1() {
+        let code = "let prices = [120, 250, 80]\n";
+        assert_eq!(calc(&format!("{code}prices[1]")), "120");
+        assert_eq!(calc(&format!("{code}prices[3]")), "80");
+        assert_eq!(calc(&format!("{code}prices[len(prices)]")), "80");
+        assert_eq!(calc(&format!("{code}prices[1] + prices[2]")), "370");
+        assert_eq!(calc(&format!("{code}-prices[1]")), "-120");
+        assert_eq!(calc("[[1, 2], [3, 4]][2][1]"), "3");
+        assert_eq!(calc("[5, 6][2]"), "6");
+    }
+
+    #[test]
+    fn item_mistakes() {
+        let code = "let prices = [120, 250, 80]\n";
+        assert_eq!(
+            error(&format!("{code}prices[0]")),
+            "error at 8: lists start at 1 in Zuno: use prices[1] for the first item"
+        );
+        assert_eq!(
+            error("[1][0]"),
+            "error at 5: lists start at 1 in Zuno: use list[1] for the first item"
+        );
+        assert_eq!(
+            error(&format!("{code}prices[10]")),
+            "error at 8: there is no item 10: 'prices' has 3 items"
+        );
+        assert_eq!(
+            error(&format!("{code}prices[-1]")),
+            "error at 8: there is no item -1: 'prices' has 3 items"
+        );
+        assert_eq!(
+            error(&format!("{code}prices[99999999999999999999999]")),
+            "error at 8: there is no item 99999999999999999999999: 'prices' has 3 items"
+        );
+        assert_eq!(
+            error("let one = [5]\none[2]"),
+            "error at 5: there is no item 2: 'one' has 1 item"
+        );
+        assert_eq!(
+            error(&format!("{code}prices[1.5]")),
+            "error at 8: an item number must be a whole number, but got 1.5"
+        );
+        assert_eq!(
+            error(&format!("{code}prices[\"a\"]")),
+            "error at 8: an item number must be a number, but got text"
+        );
+        assert_eq!(
+            error("let x = 5\nx[1]"),
+            "error at 2: '[ ]' picks an item from a list, but 'x' is a number"
+        );
+    }
+
+    #[test]
+    fn a_list_holds_one_kind_of_value() {
+        assert_eq!(
+            error("[120, \"Tisa\"]"),
+            "error at 7: a list holds one kind of value: item 1 is a number, but item 2 is text"
+        );
+        assert_eq!(
+            error("[1, 2, true]"),
+            "error at 8: a list holds one kind of value: item 1 is a number, but item 3 is true/false"
+        );
+        assert_eq!(
+            error("[[1], 2]"),
+            "error at 7: a list holds one kind of value: item 1 is a list, but item 2 is a number"
+        );
+        // Lists inside a list may be different lengths, or hold different kinds.
+        assert_eq!(calc("[[1], [\"a\", \"b\"]]"), "[[1], [\"a\", \"b\"]]");
+    }
+
+    #[test]
+    fn var_lists_can_change() {
+        let code = "var cart = [120, 250]
+cart[1] = 100
+add(cart, 80)
+print(cart)
+remove(cart, 2)
+print(cart)
+cart = [1]
+print(cart)";
+        assert_eq!(calc(code), "[100, 250, 80]\n[100, 80]\n[1]");
+    }
+
+    #[test]
+    fn an_empty_list_takes_its_kind_from_the_first_add() {
+        assert_eq!(calc("var c = []\nadd(c, \"a\")\nc"), "[\"a\"]");
+        assert_eq!(
+            error("var c = []\nadd(c, 1)\nadd(c, \"a\")"),
+            "error at 8: 'c' holds numbers, so it can't take text (a list holds one kind of value)"
+        );
+        // Empty again: any kind may come next.
+        assert_eq!(
+            calc("var c = [1]\nremove(c, 1)\nadd(c, \"a\")\nc"),
+            "[\"a\"]"
+        );
+    }
+
+    #[test]
+    fn let_lists_are_fully_fixed() {
+        let fixed = "error at 1: 'days' is fixed (made with let). Use var if it should change.";
+        let code = "let days = [\"Sat\", \"Sun\"]\n";
+        assert_eq!(error(&format!("{code}days[1] = \"Mon\"")), fixed);
+        assert_eq!(
+            error(&format!("{code}add(days, \"Mon\")")),
+            fixed.replace("at 1:", "at 5:")
+        );
+        assert_eq!(
+            error(&format!("{code}remove(days, 1)")),
+            fixed.replace("at 1:", "at 8:")
+        );
+    }
+
+    #[test]
+    fn changing_items_keeps_one_kind() {
+        assert_eq!(
+            error("var c = [1]\nc[1] = \"x\""),
+            "error at 3: 'c' holds numbers, so this item can't become text (a list holds one kind of value)"
+        );
+        assert_eq!(
+            error("var g = [[1]]\ng[1] = 5"),
+            "error at 3: 'g' holds lists, so this item can't become a number (a list holds one kind of value)"
+        );
+        assert_eq!(
+            calc("var g = [[1, 2], [3, 4]]\ng[2][1] = 30\ng"),
+            "[[1, 2], [30, 4]]"
+        );
+        assert_eq!(calc("var g = [[1]]\ng[1] = [\"a\"]\ng"), "[[\"a\"]]");
+        assert_eq!(
+            error("var c = [1]\nc[2] = 5"),
+            "error at 3: there is no item 2: 'c' has 1 item"
+        );
+        assert_eq!(
+            error("var x = 1\nx[1] = 5"),
+            "error at 3: '[ ]' picks an item from a list, but 'x' is a number"
+        );
+        assert_eq!(
+            error("nope[1] = 5"),
+            "error at 1: 'nope' doesn't exist. Create it first, like: let nope = 0"
+        );
+    }
+
+    #[test]
+    fn lists_are_copied() {
+        // Decision 6: `var b = a` makes a copy.
+        assert_eq!(
+            calc("var a = [1, 2, 3]\nvar b = a\nadd(b, 4)\nb[1] = 9\nprint(a)\nprint(b)"),
+            "[1, 2, 3]\n[9, 2, 3, 4]"
+        );
+        // A fixed list stays fixed, even through a copy.
+        assert_eq!(
+            calc("let days = [\"Sat\"]\nvar more = days\nadd(more, \"Sun\")\ndays"),
+            "[\"Sat\"]"
+        );
+        // Lists inside lists are copied too.
+        assert_eq!(
+            calc("var a = [[1]]\nvar b = a\nb[1][1] = 2\nprint(a)\nprint(b)"),
+            "[[1]]\n[[2]]"
+        );
+        // A function gets a copy.
+        let code = "fn grow(list) {
+    var mine = list
+    add(mine, 0)
+    return mine
+}
+var a = [1]
+print(grow(a))
+print(a)";
+        assert_eq!(calc(code), "[1, 0]\n[1]");
+    }
+
+    #[test]
+    fn for_each_item() {
+        assert_eq!(
+            calc("for p in [120, 250, 80] {\n  print(p * 2)\n}"),
+            "240\n500\n160"
+        );
+        assert_eq!(calc("for p in [] {\n  print(p)\n}"), "");
+        // The rounds use the list as it was when the loop started.
+        let code = "var c = [1, 2]
+for x in c {
+    add(c, x * 10)
+}
+print(c)";
+        assert_eq!(calc(code), "[1, 2, 10, 20]");
+        // The item is fixed, and disappears after the loop.
+        assert_eq!(
+            error("for p in [1] {\n  p = 2\n}"),
+            "error at 3: 'p' is fixed (made with let). Use var if it should change."
+        );
+        assert_eq!(
+            error("for x in 5 {\n}"),
+            "error at 10: 'for ... in' needs a list (like: for p in prices) or a range (like: 1..5), but got a number"
+        );
+        assert_eq!(
+            error("let p = 1\nfor p in [1] {\n}"),
+            "error at 5: 'p' already exists"
+        );
+        // Positions, the other way.
+        assert_eq!(
+            calc("let d = [\"a\", \"b\"]\nfor i in 1..len(d) {\n  print(text(i) + d[i])\n}"),
+            "1a\n2b"
+        );
+    }
+
+    #[test]
+    fn list_tool_mistakes() {
+        assert_eq!(
+            error("var c = [1]\nprint(add(c, 2))"),
+            "error at 7: 'add' changes a list and gives back nothing: use it on its own line"
+        );
+        assert_eq!(
+            error("add([1], 2)"),
+            "error at 5: 'add' needs the name of a list first, like: add(cart, 80)"
+        );
+        assert_eq!(
+            error("var c = [1]\nadd(c)"),
+            "error at 1: 'add' needs 2 values (a list and an item, like: add(cart, 80)), but got 1"
+        );
+        assert_eq!(
+            error("var c = [1]\nremove(c)"),
+            "error at 1: 'remove' needs 2 values (a list and an item number, like: remove(cart, 2)), but got 1"
+        );
+        assert_eq!(
+            error("var c = [1]\nremove(c, 0)"),
+            "error at 11: lists start at 1 in Zuno: use c[1] for the first item"
+        );
+        assert_eq!(
+            error("var n = 1\nadd(n, 2)"),
+            "error at 5: 'add' needs a list, but 'n' is a number"
+        );
+        assert_eq!(
+            error("var cart = [1]\nadd(crat, 2)"),
+            "error at 5: 'crat' doesn't exist. Did you mean 'cart'?"
+        );
+        assert_eq!(
+            error("let add = 1"),
+            "error at 5: 'add' is built into Zuno: choose another name"
+        );
+        assert_eq!(
+            error("fn remove(x) {\n}"),
+            "error at 4: 'remove' is built into Zuno: choose another name"
+        );
+    }
+
+    #[test]
+    fn list_comparisons() {
+        assert_eq!(calc("[1, 2] == [1, 2]"), "true");
+        assert_eq!(calc("[1, 2] != [2, 1]"), "true");
+        assert_eq!(calc("[] == []"), "true");
+        assert_eq!(
+            error("[1] == 1"),
+            "error at 5: can't compare a list with a number"
+        );
+        assert_eq!(
+            error("[1] + [2]"),
+            "error at 5: '+' needs numbers, but got a list"
+        );
+        assert_eq!(
+            error("if [1] {\n}"),
+            "error at 4: 'if' needs true or false, but got a list ([1])"
+        );
+    }
+
+    #[test]
+    fn very_deep_lists_give_an_error_not_a_crash() {
+        let code = "var x = []
+for i in 1..1000 {
+    x = [x]
+}";
+        assert_eq!(
+            on_big_stack(move || error(code)),
+            "error at 10: too deep: lists can go at most 200 levels inside each other"
+        );
+        // Exactly 200 deep is fine.
+        let code = "var x = []\nfor i in 1..199 {\n  x = [x]\n}\nlen(x)";
+        assert_eq!(on_big_stack(move || calc(code)), "1");
+        let code = "var x = []\nfor i in 1..199 {\n  x = [x]\n}\nvar y = []\nadd(y, x)";
+        assert!(on_big_stack(move || error(code)).contains("too deep"));
+        let code = "var x = [1]\nfor i in 1..198 {\n  x = [x]\n}\nvar z = [[[1]]]\nz[1][1] = x";
+        assert!(on_big_stack(move || error(code)).contains("too deep"));
     }
 }

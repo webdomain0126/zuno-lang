@@ -1,0 +1,29 @@
+// lists.zn: a small shopping cart
+
+let prices = [120, 250, 80]
+print(prices)          // [120, 250, 80]
+print(prices[1])       // 120: lists count from 1
+print(len(prices))     // 3
+
+var cart = []
+for price in prices {
+    if price > 100 {
+        add(cart, price)
+    }
+}
+print(cart)            // [120, 250]
+
+cart[1] = 100          // change item 1
+add(cart, 80)          // add to the end
+remove(cart, 2)        // remove item 2
+print(cart)            // [100, 80]
+
+var total = 0
+for i in 1..len(cart) {
+    total = total + cart[i]
+    print("item " + text(i) + ": " + text(cart[i]))
+}
+print("total: " + text(total))   // total: 180
+
+let days = ["Sat", "Sun"]
+print(days)            // ["Sat", "Sun"]

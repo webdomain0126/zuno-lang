@@ -484,4 +484,24 @@ print(passed)
         // Marks 25, 50, 75, 100: only 75 has grade > 0 and is not 100.
         assert_eq!(run(source), (vec!["1".to_string()], None));
     }
+
+    #[test]
+    fn the_lists_example_runs() {
+        let (shown, error) = run(include_str!("../examples/lists.zn"));
+        assert_eq!(error, None);
+        assert_eq!(
+            shown,
+            [
+                "[120, 250, 80]",
+                "120",
+                "3",
+                "[120, 250]",
+                "[100, 80]",
+                "item 1: 100",
+                "item 2: 80",
+                "total: 180",
+                "[\"Sat\", \"Sun\"]",
+            ]
+        );
+    }
 }
