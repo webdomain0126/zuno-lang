@@ -108,7 +108,17 @@ zuno> exit
 | `round(10 / 3, 2)`, `round(2.5)` | round like at school: `3.33`, `3` |
 | `// a note` | a comment: Zuno ignores it |
 
-One instruction per line, with no `;`. Blocks use `{ }`, and `else` goes on the same line as
+One instruction per line, with no `;`. Inside `[ ]` and `( )`, an instruction can go over
+several lines, and a comma after the last item is fine:
+
+```
+let menu = [
+    "Burger",
+    "Pizza",
+]
+```
+
+ Blocks use `{ }`, and `else` goes on the same line as
 the `}` before it. Names use letters, digits and `_`, start with a letter or `_`, and `Price`
 and `price` are different names.
 
@@ -167,7 +177,7 @@ Why Zuno looks the way it does: see [DESIGN.md](DESIGN.md).
 - [x] **V3** `true`/`false`, comparisons, `and`/`or`/`not`, `if`/`else`, `while`, `for`, functions
 - [x] Text: `"Hello"`, joining with `+`, `text()` and `len()`
 - [x] **v0.1** release: downloads for Windows, Linux and macOS
-- [ ] **v0.2** (Feb 2027): lists and more built-ins (done in `main`, not released yet), long lists over several lines
+- [ ] **v0.2** (Feb 2027): lists, more built-ins, long lists over several lines (all done in `main`, not released yet)
 - [ ] **v0.3** (Apr 2027): reading and writing files, better errors
 - [ ] **v0.4** (Jun 2027): maps (key → value), modules (`use`)
 - [ ] **v0.5** (Sep 2027): optional types (`let x: number`)

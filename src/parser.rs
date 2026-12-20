@@ -331,9 +331,10 @@ impl fmt::Display for Stmt {
 /// strange code like `((((((...` cannot crash Zuno.
 const MAX_DEPTH: usize = 200;
 
-/// How many tokens one line may have. Every operator makes the tree one
+/// How many tokens one instruction may have (an instruction can go over
+/// several lines inside `( )` or `[ ]`). Every operator makes the tree one
 /// level deeper, and a tree that is too deep would crash Zuno while
-/// calculating, so very long lines get a clear error instead.
+/// calculating, so very long instructions get a clear error instead.
 pub const MAX_TOKENS: usize = 10_000;
 
 /// Builds the list of instructions for some code, or explains the first
@@ -360,7 +361,7 @@ pub fn parse(tokens: &[Token]) -> Result<Vec<Stmt>, ZunoError> {
     Ok(program)
 }
 
-/// Stops lines with more than `MAX_TOKENS` tokens before parsing them.
+/// Stops instructions with more than `MAX_TOKENS` tokens before parsing them.
 fn check_line_lengths(tokens: &[Token]) -> Result<(), ZunoError> {
     let mut on_this_line = 0;
     for token in tokens {
@@ -372,7 +373,9 @@ fn check_line_lengths(tokens: &[Token]) -> Result<(), ZunoError> {
         if on_this_line > MAX_TOKENS {
             return Err(ZunoError::new(
                 token.pos,
-                format!("this line is too long: more than {MAX_TOKENS} numbers, names and symbols"),
+                format!(
+                    "too long: more than {MAX_TOKENS} numbers, names and symbols in one instruction"
+                ),
             ));
         }
     }
@@ -1062,7 +1065,14 @@ impl Parser<'_> {
         loop {
             items.push(self.expression()?);
             match self.peek() {
-                Some(t) if t.kind == TokenKind::Comma => self.advance(),
+                Some(t) if t.kind == TokenKind::Comma => {
+                    self.advance();
+                    // A comma after the last item is fine: `[1, 2,]`.
+                    if self.peek_is(&TokenKind::RightBracket) {
+                        self.advance();
+                        return Ok(items);
+                    }
+                }
                 Some(t) if t.kind == TokenKind::RightBracket => {
                     self.advance();
                     return Ok(items);
@@ -1176,7 +1186,14 @@ impl Parser<'_> {
         loop {
             args.push(self.expression()?);
             match self.peek() {
-                Some(t) if t.kind == TokenKind::Comma => self.advance(),
+                Some(t) if t.kind == TokenKind::Comma => {
+                    self.advance();
+                    // A comma after the last value is fine: `f(1, 2,)`.
+                    if self.peek_is(&TokenKind::RightParen) {
+                        self.advance();
+                        return Ok(args);
+                    }
+                }
                 Some(t) if t.kind == TokenKind::RightParen => {
                     self.advance();
                     return Ok(args);
@@ -1262,8 +1279,10 @@ mod tests {
             .join("\n")
     }
 
+    /// The first mistake in some code, found while cutting it into tokens
+    /// or while building the tree.
     fn error(text: &str) -> ZunoError {
-        parse(&tokenize(text).unwrap()).unwrap_err()
+        tokenize(text).and_then(|t| parse(&t)).unwrap_err()
     }
 
     // ---- V1: the order rules ----
@@ -1547,11 +1566,9 @@ mod tests {
     #[test]
     fn very_long_lines_give_an_error_not_a_crash() {
         let too_long = vec!["1"; 5001].join("+"); // 10,001 tokens
-        assert!(
-            error(&too_long)
-                .message
-                .starts_with("this line is too long")
-        );
+        assert!(error(&too_long).message.starts_with(
+            "too long: more than 10000 numbers, names and symbols in one instruction"
+        ));
         let ok = vec!["1"; 5000].join("+"); // 9,999 tokens
         assert!(parse(&tokenize(&ok).unwrap()).is_ok());
     }
@@ -1610,8 +1627,12 @@ mod tests {
         );
         assert_eq!(error("[1 2]").message, "expected ',' or ']', found '2'");
         assert_eq!(
-            error("[1,]").message,
-            "expected a number or a name, found ']'"
+            error("[1,,]").message,
+            "expected a number or a name, found ','"
+        );
+        assert_eq!(
+            error("[,]").message,
+            "expected a number or a name, found ','"
         );
         assert_eq!(
             error("p[]").message,
@@ -1620,5 +1641,92 @@ mod tests {
         assert_eq!(error("p[1)").message, "expected ']', found ')'");
         assert_eq!(error("p[1").message, "this '[' is never closed");
         assert_eq!(error("1 ]").message, "unexpected ']'");
+    }
+
+    // ---- v0.2: lists and calls over several lines ----
+
+    #[test]
+    fn lists_over_several_lines() {
+        let code = "let menu = [
+    \"Burger\",
+    \"Pizza\", // the best one
+    \"Pasta\"
+]
+print(menu)";
+        assert_eq!(
+            show(code),
+            "let menu = [\"Burger\", \"Pizza\", \"Pasta\"]\nprint(menu)"
+        );
+        assert_eq!(
+            show("let g = [\n  [1, 2],\n  [3, 4],\n]"),
+            "let g = [[1, 2], [3, 4]]"
+        );
+        assert_eq!(show("let e = [\n]"), "let e = []");
+        // Windows line endings too.
+        assert_eq!(show("let p = [\r\n  1,\r\n  2,\r\n]"), "let p = [1, 2]");
+    }
+
+    #[test]
+    fn calls_over_several_lines() {
+        assert_eq!(
+            show("print(total(\n  120,\n  250,\n))"),
+            "print(total(120, 250))"
+        );
+        assert_eq!(show("let x = (1 +\n  2)"), "let x = (1 + 2)");
+        assert_eq!(
+            show("fn f(a,\n  b) {\n  return a\n}"),
+            "fn f(a, b) { return a }"
+        );
+    }
+
+    #[test]
+    fn a_comma_after_the_last_item() {
+        assert_eq!(show("[1, 2,]"), "[1, 2]");
+        assert_eq!(show("f(1, 2,)"), "f(1, 2)");
+        assert_eq!(show("[1,]"), "[1]");
+    }
+
+    #[test]
+    fn a_bracket_never_closed_is_found_at_the_bracket() {
+        // The next instruction starts on a new line: the `(` was never closed.
+        let e = error("print(1\nlet x = 2");
+        assert_eq!(
+            (e.pos, e.message.as_str()),
+            (Pos::new(1, 6), "this '(' is never closed")
+        );
+        let e = error("let menu = [\n  \"Burger\",\n  \"Pizza\"\nprint(menu)");
+        assert_eq!(
+            (e.pos, e.message.as_str()),
+            (Pos::new(1, 12), "this '[' is never closed")
+        );
+        let e = error("if true {\n  print(1\n}");
+        assert_eq!(
+            (e.pos, e.message.as_str()),
+            (Pos::new(2, 8), "this '(' is never closed")
+        );
+        let e = error("let a = [1,\n  2");
+        assert_eq!(
+            (e.pos, e.message.as_str()),
+            (Pos::new(1, 9), "this '[' is never closed")
+        );
+        // The inner bracket is the one reported.
+        let e = error("print([1,\nlet x = 1");
+        assert_eq!(
+            (e.pos, e.message.as_str()),
+            (Pos::new(1, 7), "this '[' is never closed")
+        );
+        // Lines after the list still count, for errors there.
+        let e = error("let p = [\n  1,\n]\nlet q = (");
+        assert_eq!(e.pos.line, 4);
+    }
+
+    #[test]
+    fn the_length_limit_counts_one_instruction() {
+        // 5,001 numbers over 5,001 lines are still one instruction.
+        let items = vec!["1"; 5001].join(",\n");
+        let too_long = format!("[\n{items}\n]");
+        assert!(error(&too_long).message.starts_with("too long"));
+        let items = vec!["1"; 4999].join(",\n");
+        assert!(parse(&tokenize(&format!("[\n{items}\n]")).unwrap()).is_ok());
     }
 }

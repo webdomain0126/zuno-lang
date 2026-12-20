@@ -142,6 +142,24 @@ function style as `len`.
   languages with binary numbers.
 - The six names are built in, so they can't be used for variables or functions.
 
+## Lists and calls over several lines
+
+Decided together in v0.2:
+
+- Inside `[ ]` and `( )`, a new line does not end the instruction, so long lists and calls can
+  be written one item per line, like in Python. Inside `{ }` (blocks), new lines still end
+  instructions, as always.
+- A comma after the last item is fine: `[1, 2,]` and `f(1, 2,)`. Adding, removing or moving
+  a line then never needs a comma fixed on another line. Rust, Go, Python and TypeScript all
+  allow it.
+- If a new line inside a bracket starts with something that begins a new instruction (`let`,
+  `print`, `if`, `}`, ...), the bracket was surely never closed. The error points at that
+  bracket (*this '(' is never closed*), not at the place the parser got confused.
+- The `zuno>` prompt waits with `...` until every `{`, `[` and `(` is closed.
+- The length limit (10,000 numbers, names and symbols) now counts one instruction, even when it
+  goes over several lines. A list can have about 5,000 items written in the code; bigger data
+  will come from files.
+
 ## Errors
 
 - Positions count from 1 (line 1, column 1), because people count from 1.
@@ -156,7 +174,7 @@ function style as `len`.
 Zuno never crashes on strange input; it explains instead:
 
 - at most 200 brackets, minus signs or blocks inside each other
-- at most 10,000 numbers, names and symbols on one line
+- at most 10,000 numbers, names and symbols in one instruction
 - lists at most 200 levels inside each other (`[[[...]]]`), so a loop like `x = [x]` stops
   with an error instead of crashing. Each list remembers its own depth, so the check is quick.
 - at most 1,000 function calls inside each other ("does a function keep calling itself

@@ -20,8 +20,13 @@ All notable changes to Zuno are listed here.
 - **More built-ins:** `sum`, `min`, `max`, `has(list, item)`, `sort(list)` (gives back a sorted
   copy; text A to Z ignoring capitals), and `round(x)` / `round(x, 2)` (school rounding: 2.5 → 3).
 
+- **Long lists and calls over several lines:** inside `[ ]` and `( )`, new lines don't end
+  the instruction, and a comma after the last item is fine. A bracket that is never closed is
+  reported at the bracket. The `zuno>` prompt waits until `[` and `(` are closed too.
+
 ### Changed
 
+- The length limit now counts one instruction (which can span several lines), not one line.
 - `add`, `remove`, `sum`, `min`, `max`, `has`, `sort` and `round` are now built in, so they can't be used as names for variables or
   functions. Using a built-in name now says *'add' is built into Zuno: choose another name*.
 

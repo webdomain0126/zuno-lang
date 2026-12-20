@@ -153,6 +153,64 @@ pub const KEYWORDS: [&str; 15] = [
 
 /// Cuts code into tokens, or explains the first mistake.
 pub fn tokenize(text: &str) -> Result<Vec<Token>, ZunoError> {
+    join_bracket_lines(tokenize_lines(text)?)
+}
+
+/// Inside `( )` and `[ ]`, a new line doesn't end the instruction, so long
+/// lists and calls can be written over several lines:
+///
+/// ```text
+/// let menu = [
+///     "Burger",
+///     "Pizza",
+/// ]
+/// ```
+///
+/// If a new line inside a bracket starts with something that begins a new
+/// instruction (`let`, `print`, `}`, ...), the bracket was surely never
+/// closed: that is said at the bracket, not somewhere later.
+fn join_bracket_lines(tokens: Vec<Token>) -> Result<Vec<Token>, ZunoError> {
+    let mut open: Vec<&Token> = Vec::new(); // brackets not closed yet
+    let mut joined = Vec::with_capacity(tokens.len());
+    let mut skipped_line = false;
+    for token in &tokens {
+        match token.kind {
+            TokenKind::Newline if !open.is_empty() => {
+                skipped_line = true;
+                continue;
+            }
+            TokenKind::Let
+            | TokenKind::Var
+            | TokenKind::Print
+            | TokenKind::If
+            | TokenKind::Else
+            | TokenKind::While
+            | TokenKind::For
+            | TokenKind::Fn
+            | TokenKind::Return
+            | TokenKind::RightBrace
+                if skipped_line =>
+            {
+                let bracket = open.last().expect("only skipped inside a bracket");
+                return Err(ZunoError::new(
+                    bracket.pos,
+                    format!("this '{}' is never closed", bracket.kind),
+                ));
+            }
+            TokenKind::LeftParen | TokenKind::LeftBracket => open.push(token),
+            TokenKind::RightParen | TokenKind::RightBracket => {
+                open.pop();
+            }
+            _ => {}
+        }
+        skipped_line = false;
+        joined.push(token.clone());
+    }
+    Ok(joined)
+}
+
+/// Cuts text into tokens, keeping every new line.
+fn tokenize_lines(text: &str) -> Result<Vec<Token>, ZunoError> {
     // Work with characters (not bytes), so columns are right for any letter.
     let chars: Vec<char> = text.chars().collect();
     let mut tokens = Vec::new();

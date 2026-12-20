@@ -1,6 +1,10 @@
 // lists.zn: a small shopping cart
 
-let prices = [120, 250, 80]
+let prices = [
+    120,
+    250,
+    80,     // a comma after the last item is fine
+]
 print(prices)          // [120, 250, 80]
 print(prices[1])       // 120: lists count from 1
 print(len(prices))     // 3

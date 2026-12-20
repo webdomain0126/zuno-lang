@@ -194,21 +194,22 @@ fn respond(interpreter: &mut Interpreter, input: &str) -> Reply {
     }
 }
 
-/// Is a block still open (more `{` than `}`)? Then the prompt waits for
+/// Is a block, list or call still open (more `{`, `[` or `(` than closed)?
+/// Then the prompt waits for
 /// more lines before running anything.
 fn needs_more(input: &str) -> bool {
     let Ok(tokens) = lexer::tokenize(input) else {
         return false; // a mistake: show it now
     };
-    let open = tokens
-        .iter()
-        .filter(|t| t.kind == TokenKind::LeftBrace)
-        .count();
-    let close = tokens
-        .iter()
-        .filter(|t| t.kind == TokenKind::RightBrace)
-        .count();
-    open > close
+    let mut open = 0i64; // `{`, `(` and `[` not closed yet
+    for t in &tokens {
+        match t.kind {
+            TokenKind::LeftBrace | TokenKind::LeftParen | TokenKind::LeftBracket => open += 1,
+            TokenKind::RightBrace | TokenKind::RightParen | TokenKind::RightBracket => open -= 1,
+            _ => {}
+        }
+    }
+    open > 0
 }
 
 /// The `zuno>` prompt: reads one line at a time until `exit`.
@@ -507,6 +508,40 @@ print(passed)
                 "true",
                 "64.29",
             ]
+        );
+    }
+
+    #[test]
+    fn the_prompt_waits_for_lists_and_calls_to_close() {
+        assert!(needs_more("let menu = [\n"));
+        assert!(needs_more("let menu = [\n  \"Burger\",\n"));
+        assert!(needs_more("print(sum(\n"));
+        assert!(!needs_more("let menu = [\n  \"Burger\",\n]\n"));
+        // A bracket that is surely never closed: show the mistake now.
+        assert!(!needs_more("print(1\nlet x = 2\n"));
+        let mut z = Interpreter::new();
+        assert_eq!(
+            respond(&mut z, "let menu = [\n  \"Burger\",\n  \"Pizza\",\n]\n"),
+            Reply::Nothing
+        );
+        assert_eq!(respond(&mut z, "menu"), say("[\"Burger\", \"Pizza\"]"));
+    }
+
+    #[test]
+    fn a_long_list_in_a_file() {
+        let code = "let prices = [
+    120,
+    250,
+    80,
+]
+print(sum(prices))
+print(prices[4])";
+        let (shown, error) = run(code);
+        assert_eq!(shown, ["450"]);
+        // The mistake is on line 7, even though the list took 5 lines.
+        assert_eq!(
+            error.unwrap(),
+            "error at line 7, col 14: there is no item 4: 'prices' has 3 items\n  7 | print(prices[4])\n    |              ^"
         );
     }
 }
