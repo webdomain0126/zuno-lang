@@ -7,6 +7,14 @@ Why Zuno works the way it does. Each choice was made by Zuno's creator, Tisa Akh
 **Never give a wrong answer silently.** When Zuno cannot do something, it says so clearly,
 with the exact place and a hint. Most of the choices below follow from this.
 
+## The reading rule
+
+**Easy to read for beginners, never annoying for programmers.** A beginner can guess what the
+code does; a programmer can write it fast. Zuno is a programming language, not English
+literature: it uses plain words where they are clearer (`and`, `let`, `for price in prices`),
+and short symbols where everyone already knows them (`+`, `==`, `[ ]`). Every new feature is
+checked against this rule.
+
 ## Exact numbers
 
 `0.1 + 0.2` is `0.3`, not `0.30000000000000004`. Every number is an exact fraction of
@@ -159,6 +167,38 @@ Decided together in v0.2:
 - The length limit (10,000 numbers, names and symbols) now counts one instruction, even when it
   goes over several lines. A list can have about 5,000 items written in the code; bigger data
   will come from files.
+
+## Files
+
+Decided together in v0.3: `read`, `write`, `append`, `lines` and `exists`, plus text tools
+to work with what's inside: `number`, `split`, `join`, `trim`, `upper` and `lower`.
+
+```
+var total = 0
+for row in lines("prices.txt") {
+    total = total + number(row)
+}
+write("total.txt", "Total: " + text(total))
+```
+
+- **A program can only use files in its own folder** (and the folders inside it). Then running
+  someone else's `.zn` file can never touch your other files. `read("../secret.txt")`,
+  `read("/etc/passwd")` and `read("C:/x.txt")` all say *Zuno can only use files in the
+  program's folder*, and a link inside the folder that points outside isn't followed. For
+  `zuno run shop/bill.zn`, the folder is `shop`; for the `zuno>` prompt, it's the folder the
+  prompt was started in.
+- `write` replaces a file, and `append` adds to its end; both create the file if needed. Like
+  `add`, they give back nothing, so they go on their own line.
+- `write` needs text: `write("total.txt", 450)` says to use `text(...)` first, like `+` does.
+- `lines` works with Windows line endings, and a new line at the very end doesn't make an empty
+  last line.
+- `number("120")` turns text into an exact number. Spaces around it are fine; anything else
+  that isn't written like a Zuno number (`"12,5"`, `"abc"`) is a clear error, never a silent 0.
+  `number` is a common name, but `number(row)` reads best, so it is built in like `text`.
+- `split` cuts text at a separator; `join` puts a list of text back together. `join` needs
+  text items, like `+` does.
+- Files must be text (UTF-8) and at most 100 MB, so a huge or binary file gives an error
+  instead of freezing Zuno.
 
 ## Errors
 

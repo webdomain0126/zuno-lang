@@ -17,12 +17,14 @@
 //! (see `number.rs`), so nothing is ever rounded.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::error::{Pos, ZunoError};
+use crate::files;
 use crate::lexer::quoted;
 use crate::number::{self, Number};
 use crate::parser::{BinaryOp, Expr, Function, LogicOp, Stmt};
@@ -157,8 +159,12 @@ enum Flow {
 /// - `sum`, `min`, `max` of a list; `has(list, item)`; `sort(list)` gives
 ///   back a sorted copy
 /// - `round(x)` and `round(x, 2)`: school rounding (2.5 → 3)
-pub const BUILT_IN: [&str; 10] = [
-    "text", "len", "add", "remove", "sum", "min", "max", "has", "sort", "round",
+/// - files (only in the program's folder): `read`, `write`, `append`,
+///   `lines`, `exists`
+/// - text: `number("12.5")`, `split`, `join`, `trim`, `upper`, `lower`
+pub const BUILT_IN: [&str; 21] = [
+    "text", "len", "add", "remove", "sum", "min", "max", "has", "sort", "round", "read", "write",
+    "append", "lines", "exists", "number", "split", "join", "trim", "upper", "lower",
 ];
 
 /// The most decimals `round` can keep.
@@ -186,11 +192,22 @@ pub struct Interpreter {
     in_function: bool,
     calls: usize,
     depth: usize,
+    /// The program's folder: the only place its files can be.
+    folder: PathBuf,
 }
 
 impl Interpreter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An interpreter whose program lives in `folder`: `read("a.txt")`
+    /// means the file `a.txt` in that folder.
+    pub fn in_folder(folder: PathBuf) -> Self {
+        Self {
+            folder,
+            ..Self::default()
+        }
     }
 
     /// Runs one top-level instruction. `show` receives each printed line
@@ -556,7 +573,12 @@ impl Interpreter {
                 None if BUILT_IN.contains(&name.as_str()) => Err(ZunoError::new(
                     *pos,
                     format!(
-                        "'{name}' changes a list and gives back nothing: use it on its own line"
+                        "'{name}' {} and gives back nothing: use it on its own line",
+                        if name == "add" || name == "remove" {
+                            "changes a list"
+                        } else {
+                            "writes a file"
+                        }
                     ),
                 )),
                 None => Err(ZunoError::new(
@@ -716,7 +738,7 @@ impl Interpreter {
         show: &mut dyn FnMut(&str),
     ) -> Result<Option<Value>, ZunoError> {
         let needs = match name {
-            "add" | "remove" | "has" => 2,
+            "add" | "remove" | "has" | "write" | "append" | "split" | "join" => 2,
             _ => 1,
         };
         if name == "round" && !matches!(args.len(), 1 | 2) {
@@ -733,6 +755,11 @@ impl Interpreter {
                 "add" => " (a list and an item, like: add(cart, 80))",
                 "remove" => " (a list and an item number, like: remove(cart, 2))",
                 "has" => " (a list and an item, like: has(prices, 250))",
+                "write" | "append" => {
+                    " (a file name and some text, like: write(\"report.txt\", \"Total: 450\"))"
+                }
+                "split" => " (a text and what to cut at, like: split(\"a,b\", \",\"))",
+                "join" => " (a list of text and what goes between, like: join(names, \", \"))",
                 _ => "",
             };
             let word = if needs == 1 { "value" } else { "values" };
@@ -750,7 +777,110 @@ impl Interpreter {
         }
 
         let value = self.evaluate(&args[0], show)?;
+        let at = args[0].start();
         match name {
+            "read" | "write" | "append" | "lines" | "exists" => {
+                let file = needs_text(name, value, at)?;
+                let fail = |message: String| ZunoError::new(at, message);
+                return match name {
+                    "read" => files::read(&self.folder, &file)
+                        .map(|t| Some(Value::Text(t)))
+                        .map_err(fail),
+                    "lines" => files::lines(&self.folder, &file)
+                        .map(|lines| {
+                            let items = lines.into_iter().map(Value::Text).collect();
+                            Some(Value::List(Rc::new(List::new(items))))
+                        })
+                        .map_err(fail),
+                    "exists" => files::exists(&self.folder, &file)
+                        .map(|e| Some(Value::Bool(e)))
+                        .map_err(fail),
+                    _ => {
+                        let content = self.evaluate(&args[1], show)?;
+                        let Value::Text(content) = content else {
+                            return Err(ZunoError::new(
+                                args[1].start(),
+                                format!(
+                                    "'{name}' needs text to write, but got {}: use text(...) first",
+                                    content.kind()
+                                ),
+                            ));
+                        };
+                        files::save(&self.folder, &file, &content, name == "append")
+                            .map(|_| None)
+                            .map_err(fail)
+                    }
+                };
+            }
+            "number" => {
+                return match value {
+                    Value::Number(n) => Ok(Some(Value::Number(n))),
+                    Value::Text(t) => match text_to_number(&t) {
+                        Some(n) => Ok(Some(Value::Number(n))),
+                        None => Err(ZunoError::new(
+                            at,
+                            format!("can't turn {} into a number", quoted(&t)),
+                        )),
+                    },
+                    other => Err(ZunoError::new(
+                        at,
+                        format!(
+                            "'number' needs text, like: number(\"120\"), but got {}",
+                            other.kind()
+                        ),
+                    )),
+                };
+            }
+            "trim" | "upper" | "lower" => {
+                let t = needs_text(name, value, at)?;
+                return Ok(Some(Value::Text(match name {
+                    "trim" => t.trim().to_string(),
+                    "upper" => t.to_uppercase(),
+                    _ => t.to_lowercase(),
+                })));
+            }
+            "split" => {
+                let t = needs_text(name, value, at)?;
+                let sep = self.evaluate(&args[1], show)?;
+                let sep = needs_text(name, sep, args[1].start())?;
+                if sep.is_empty() {
+                    return Err(ZunoError::new(
+                        args[1].start(),
+                        "'split' needs something to cut at, like \",\"",
+                    ));
+                }
+                let items = t
+                    .split(sep.as_str())
+                    .map(|p| Value::Text(p.to_string()))
+                    .collect();
+                return Ok(Some(Value::List(Rc::new(List::new(items)))));
+            }
+            "join" => {
+                let Value::List(list) = value else {
+                    return Err(ZunoError::new(
+                        at,
+                        format!("'join' needs a list, but got {}", value.kind()),
+                    ));
+                };
+                let sep = self.evaluate(&args[1], show)?;
+                let sep = needs_text(name, sep, args[1].start())?;
+                let mut parts = Vec::with_capacity(list.items.len());
+                for item in &list.items {
+                    match item {
+                        Value::Text(t) => parts.push(t.as_str()),
+                        other => {
+                            return Err(ZunoError::new(
+                                at,
+                                format!(
+                                    "'join' needs a list of text, but it holds {}: use text(...) on each item first",
+                                    other.kinds()
+                                ),
+                            ));
+                        }
+                    }
+                }
+                return Ok(Some(Value::Text(parts.join(&sep))));
+            }
             "sum" | "min" | "max" | "sort" | "has" => {
                 let Value::List(list) = value else {
                     return Err(ZunoError::new(
@@ -758,7 +888,6 @@ impl Interpreter {
                         format!("'{name}' needs a list, but got {}", value.kind()),
                     ));
                 };
-                let at = args[0].start();
                 if name == "has" {
                     let item = self.evaluate(&args[1], show)?;
                     return Ok(Some(Value::Bool(list.items.contains(&item))));
@@ -927,6 +1056,38 @@ impl Interpreter {
         };
         ZunoError::new(pos, message)
     }
+}
+
+/// Text for a built-in that needs text, or a clear error.
+fn needs_text(name: &str, value: Value, at: Pos) -> Result<String, ZunoError> {
+    match value {
+        Value::Text(t) => Ok(t),
+        other => Err(ZunoError::new(
+            at,
+            format!("'{name}' needs text, but got {}", other.kind()),
+        )),
+    }
+}
+
+/// `number("12.5")`: text written like a Zuno number (maybe with a minus
+/// sign, and spaces around it) becomes that exact number.
+fn text_to_number(text: &str) -> Option<Number> {
+    let t = text.trim();
+    let (negative, digits) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t),
+    };
+    let (whole, decimals) = digits.split_once('.').unwrap_or((digits, ""));
+    let ok = |part: &str| part.chars().all(|c| c.is_ascii_digit());
+    if whole.is_empty()
+        || !ok(whole)
+        || !ok(decimals)
+        || (digits.contains('.') && decimals.is_empty())
+    {
+        return None;
+    }
+    let n = number::parse(digits);
+    Some(if negative { -n } else { n })
 }
 
 /// `sum`, `min`, `max` and `sort` of a list's items. `at` is where the list
@@ -1247,7 +1408,12 @@ mod tests {
     /// Runs code like a file (functions first) and returns everything it
     /// showed, or the first error in its short form.
     fn run(code: &str) -> Result<Vec<String>, String> {
-        let mut interpreter = Interpreter::new();
+        run_in(PathBuf::new(), code)
+    }
+
+    /// The same, for a program whose files are in `folder`.
+    fn run_in(folder: PathBuf, code: &str) -> Result<Vec<String>, String> {
+        let mut interpreter = Interpreter::in_folder(folder);
         let program = parse(&tokenize(code).map_err(|e| e.short())?).map_err(|e| e.short())?;
         let mut shown = Vec::new();
         for stmt in &program {
@@ -2187,6 +2353,148 @@ for i in 1..1000 {
     #[test]
     fn the_new_names_are_built_in() {
         for name in ["sum", "min", "max", "has", "sort", "round"] {
+            assert_eq!(
+                error(&format!("let {name} = 1")),
+                format!("error at 5: '{name}' is built into Zuno: choose another name")
+            );
+        }
+    }
+
+    // ---- v0.3: files and text tools ----
+
+    /// A new, empty folder for one test.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("zuno-it-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_program_adds_up_a_file() {
+        let dir = folder("shop");
+        std::fs::write(dir.join("prices.txt"), "120\n250\r\n 80 \n").unwrap();
+        let code = "var total = 0
+for row in lines(\"prices.txt\") {
+    total = total + number(row)
+}
+write(\"total.txt\", \"Total: \" + text(total))
+append(\"total.txt\", \"!\")
+print(read(\"total.txt\"))
+print(exists(\"total.txt\"))
+print(exists(\"nope.txt\"))";
+        assert_eq!(
+            run_in(dir.clone(), code).unwrap(),
+            ["Total: 450!", "true", "false"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("total.txt")).unwrap(),
+            "Total: 450!"
+        );
+    }
+
+    #[test]
+    fn files_stay_in_the_programs_folder() {
+        let dir = folder("safe");
+        let no = "Zuno can only use files in the program's folder";
+        for code in [
+            "read(\"../x.txt\")",
+            "write(\"../x.txt\", \"x\")",
+            "append(\"/tmp/x.txt\", \"x\")",
+            "lines(\"C:/x.txt\")",
+            "exists(\"..\")",
+        ] {
+            let e = run_in(dir.clone(), code).unwrap_err();
+            assert!(e.ends_with(no), "{code}: {e}");
+        }
+        assert!(!dir.parent().unwrap().join("x.txt").exists());
+    }
+
+    #[test]
+    fn file_mistakes() {
+        let dir = folder("mistakes");
+        let e = |code: &str| run_in(dir.clone(), code).unwrap_err();
+        assert_eq!(
+            e("read(\"nope.txt\")"),
+            "error at 6: can't find 'nope.txt' in the program's folder"
+        );
+        assert_eq!(
+            e("read(5)"),
+            "error at 6: 'read' needs text, but got a number"
+        );
+        assert_eq!(
+            e("print(write(\"a.txt\", \"x\"))"),
+            "error at 7: 'write' writes a file and gives back nothing: use it on its own line"
+        );
+        assert_eq!(
+            e("write(\"a.txt\", 450)"),
+            "error at 16: 'write' needs text to write, but got a number: use text(...) first"
+        );
+        assert_eq!(
+            e("write(\"a.txt\")"),
+            "error at 1: 'write' needs 2 values (a file name and some text, like: write(\"report.txt\", \"Total: 450\")), but got 1"
+        );
+    }
+
+    #[test]
+    fn text_to_numbers() {
+        assert_eq!(calc("number(\"120\")"), "120");
+        assert_eq!(calc("number(\" 12.5 \")"), "12.5");
+        assert_eq!(calc("number(\"-0.1\") + number(\"0.3\")"), "0.2");
+        assert_eq!(calc("number(7)"), "7");
+        for bad in [
+            "abc", "12,5", "1.", ".5", "", "-", "1e5", "+1", "1.2.3", "12 5",
+        ] {
+            assert_eq!(
+                error(&format!("number({})", crate::lexer::quoted(bad))),
+                format!(
+                    "error at 8: can't turn {} into a number",
+                    crate::lexer::quoted(bad)
+                ),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            error("number(true)"),
+            "error at 8: 'number' needs text, like: number(\"120\"), but got true/false"
+        );
+    }
+
+    #[test]
+    fn text_tools() {
+        assert_eq!(calc("split(\"a,b,c\", \",\")"), "[\"a\", \"b\", \"c\"]");
+        assert_eq!(calc("split(\"a, b\", \", \")"), "[\"a\", \"b\"]");
+        assert_eq!(calc("split(\"abc\", \",\")"), "[\"abc\"]");
+        assert_eq!(calc("split(\"a,,b\", \",\")"), "[\"a\", \"\", \"b\"]");
+        assert_eq!(calc("join([\"a\", \"b\"], \", \")"), "a, b");
+        assert_eq!(calc("join([], \", \")"), "");
+        assert_eq!(calc("trim(\"  hi \\n\")"), "hi");
+        assert_eq!(calc("upper(\"zuno\")"), "ZUNO");
+        assert_eq!(calc("lower(\"Tisa\")"), "tisa");
+        assert_eq!(
+            error("split(\"a\", \"\")"),
+            "error at 12: 'split' needs something to cut at, like \",\""
+        );
+        assert_eq!(
+            error("join([1, 2], \",\")"),
+            "error at 6: 'join' needs a list of text, but it holds numbers: use text(...) on each item first"
+        );
+        assert_eq!(
+            error("upper(5)"),
+            "error at 7: 'upper' needs text, but got a number"
+        );
+        assert_eq!(
+            error("join(\"ab\", \",\")"),
+            "error at 6: 'join' needs a list, but got text"
+        );
+    }
+
+    #[test]
+    fn the_newest_names_are_built_in() {
+        for name in [
+            "read", "write", "append", "lines", "exists", "number", "split", "join", "trim",
+            "upper", "lower",
+        ] {
             assert_eq!(
                 error(&format!("let {name} = 1")),
                 format!("error at 5: '{name}' is built into Zuno: choose another name")

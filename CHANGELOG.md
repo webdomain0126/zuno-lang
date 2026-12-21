@@ -2,6 +2,21 @@
 
 All notable changes to Zuno are listed here.
 
+## [Unreleased]
+
+### Added
+
+- **Files:** `read`, `write`, `append`, `lines` and `exists`. A program can only use files in
+  its own folder (and the folders inside it), so running someone else's `.zn` file can't touch
+  your other files. Files must be text, up to 100 MB.
+- **Text tools:** `number("120")`, `split`, `join`, `trim`, `upper`, `lower`.
+- The reading rule in DESIGN.md: easy to read for beginners, never annoying for programmers.
+
+### Changed
+
+- `read`, `write`, `append`, `lines`, `exists`, `number`, `split`, `join`, `trim`, `upper` and
+  `lower` are now built in, so they can't be used as names.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

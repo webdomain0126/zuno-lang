@@ -106,6 +106,11 @@ zuno> exit
 | `has(prices, 250)` | is the item in the list? (`true`/`false`) |
 | `sort(prices)` | a sorted copy: numbers small to big, text A to Z |
 | `round(10 / 3, 2)`, `round(2.5)` | round like at school: `3.33`, `3` |
+| `read("notes.txt")`, `lines("prices.txt")` | a file's text, or its lines as a list |
+| `write("total.txt", "450")`, `append(...)` | replace a file, or add to its end |
+| `exists("notes.txt")` | is the file there? |
+| `number("120")`, `split("a,b", ",")`, `join(list, ", ")` | text to a number; cut text; join text |
+| `trim(" hi ")`, `upper("hi")`, `lower("HI")` | remove spaces; capitals; small letters |
 | `// a note` | a comment: Zuno ignores it |
 
 One instruction per line, with no `;`. Inside `[ ]` and `( )`, an instruction can go over
@@ -131,6 +136,7 @@ and `price` are different names.
 - text and numbers don't mix by accident: `"Total: " + 200` is a mistake; write `"Total: " + text(200)`
 - a list holds one kind of value, and a `let` list can't change at all
 - lists are copied: after `var b = a`, changing `b` never changes `a`
+- a program can only use files in its own folder, so running someone else's `.zn` file is safe
 
 ## Friendly errors
 
@@ -178,7 +184,7 @@ Why Zuno looks the way it does: see [DESIGN.md](DESIGN.md).
 - [x] Text: `"Hello"`, joining with `+`, `text()` and `len()`
 - [x] **v0.1** release: downloads for Windows, Linux and macOS
 - [x] **v0.2**: lists, `sum` / `min` / `max` / `has` / `sort` / `round`, long lists over several lines
-- [ ] **v0.3** (Apr 2027): reading and writing files, better errors
+- [ ] **v0.3** (Apr 2027): reading and writing files, text tools (done in `main`, not released yet), better errors
 - [ ] **v0.4** (Jun 2027): maps (key → value), modules (`use`)
 - [ ] **v0.5** (Sep 2027): optional types (`let x: number`)
 - [ ] **v1.0** (Dec 2027): a faster engine, a docs website, stable

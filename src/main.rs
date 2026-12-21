@@ -7,12 +7,14 @@
 //! lexer (cut into tokens) → parser (build instructions) → interpreter (run).
 
 mod error;
+mod files;
 mod interpreter;
 mod lexer;
 mod number;
 mod parser;
 
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use interpreter::Interpreter;
@@ -102,7 +104,13 @@ fn run_file(path: &str) -> ExitCode {
         }
     };
     let mut stdout = io::stdout();
-    let result = run_source(&source, &mut |line| {
+    // The program's files are next to it: `read("a.txt")` in
+    // `shop/bill.zn` means `shop/a.txt`.
+    let folder = Path::new(path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let result = run_source(&source, folder, &mut |line| {
         // A closed output (like `zuno run x.zn | head`) is not a Zuno error.
         let _ = writeln!(stdout, "{line}");
     });
@@ -119,10 +127,14 @@ fn run_file(path: &str) -> ExitCode {
 /// Runs the code of a file, sending each printed line to `show` as soon as
 /// it is printed. All functions are created first, so a function can be
 /// used above the place where it is written.
-fn run_source(source: &str, show: &mut dyn FnMut(&str)) -> Result<(), error::ZunoError> {
+fn run_source(
+    source: &str,
+    folder: PathBuf,
+    show: &mut dyn FnMut(&str),
+) -> Result<(), error::ZunoError> {
     let tokens = lexer::tokenize(source)?;
     let program = parser::parse(&tokens)?;
-    let mut interpreter = Interpreter::new();
+    let mut interpreter = Interpreter::in_folder(folder);
     for stmt in &program {
         if let Stmt::Fn(function) = stmt {
             interpreter.define(function)?;
@@ -281,7 +293,9 @@ mod tests {
     /// long form (if any).
     fn run(source: &str) -> (Vec<String>, Option<String>) {
         let mut printed = Vec::new();
-        let result = run_source(source, &mut |line| printed.push(line.to_string()));
+        let result = run_source(source, PathBuf::new(), &mut |line| {
+            printed.push(line.to_string())
+        });
         (printed, result.err().map(|e| e.with_code(source)))
     }
 
@@ -543,5 +557,49 @@ print(prices[4])";
             error.unwrap(),
             "error at line 7, col 14: there is no item 4: 'prices' has 3 items\n  7 | print(prices[4])\n    |              ^"
         );
+    }
+
+    #[test]
+    fn a_file_uses_files_in_its_own_folder() {
+        let dir = std::env::temp_dir().join(format!("zuno-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("name.txt"), "Tisa").unwrap();
+        let mut shown = Vec::new();
+        run_source("print(read(\"name.txt\"))", dir, &mut |l| {
+            shown.push(l.to_string())
+        })
+        .unwrap();
+        assert_eq!(shown, ["Tisa"]);
+    }
+
+    #[test]
+    fn the_files_example_runs() {
+        // In a copy, so the test doesn't write into the examples folder.
+        let dir = std::env::temp_dir().join(format!("zuno-example-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("prices.txt"),
+            include_str!("../examples/prices.txt"),
+        )
+        .unwrap();
+        let mut shown = Vec::new();
+        run_source(
+            include_str!("../examples/files.zn"),
+            dir.clone(),
+            &mut |l| shown.push(l.to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            shown,
+            [
+                "Total: 450",
+                "Total: 450\nItems: 3\n",
+                "Burger | Pizza | Pasta",
+                "BURGER"
+            ]
+        );
+        assert!(dir.join("total.txt").exists());
     }
 }

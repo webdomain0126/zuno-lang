@@ -1,0 +1,16 @@
+// files.zn: add up the prices in prices.txt, and save the total
+// (Zuno only uses files in the program's own folder.)
+
+var total = 0
+for row in lines("prices.txt") {
+    total = total + number(row)
+}
+print("Total: " + text(total))        // Total: 450
+
+write("total.txt", "Total: " + text(total) + "\n")
+append("total.txt", "Items: " + text(len(lines("prices.txt"))) + "\n")
+print(read("total.txt"))
+
+let menu = split("Burger, Pizza, Pasta", ", ")
+print(join(menu, " | "))                // Burger | Pizza | Pasta
+print(upper(menu[1]))                   // BURGER
