@@ -208,6 +208,18 @@ write("total.txt", "Total: " + text(total))
 - Mistakes in how code is written are reported **before** anything runs. Mistakes while
   running (like dividing by zero) stop the program at that line.
 - A failed instruction changes nothing: `let price = 1 / 0` does not create `price`.
+- **Hints for other languages.** Code written the way Python, JavaScript or C would write it
+  gets a `hint:` line with the Zuno way: `elif` → `else if`, `def` → `fn`, `x++` →
+  `x = x + 1`, `if x = 5` → `==`, `null` → a real value, `;` → a new line, `#` → `//`.
+  Hints only change the message of code that is already a mistake: `case` and `say` are still
+  fine names, and `x - -3` is still a calculation.
+- **Where inside functions.** A mistake inside a function also lists the calls that led there,
+  innermost first: `in tax(), called at line 9`. A function calling itself many times is one
+  line, `(999 times)`, and at most 4 lines are shown.
+- **Colours.** `error` and the `^` are red, the line numbers grey, the hint green. Colours are
+  only used on a screen that shows them: never in files, pipes, or when `NO_COLOR` is set
+  (no-color.org). The old Windows console shows colour codes as strange symbols, so on Windows
+  only Windows Terminal, the VS Code terminal and Git Bash get colours.
 
 ## Safety limits
 

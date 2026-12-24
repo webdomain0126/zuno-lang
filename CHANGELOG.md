@@ -11,9 +11,18 @@ All notable changes to Zuno are listed here.
   your other files. Files must be text, up to 100 MB.
 - **Text tools:** `number("120")`, `split`, `join`, `trim`, `upper`, `lower`.
 - The reading rule in DESIGN.md: easy to read for beginners, never annoying for programmers.
+- **Better errors:**
+  - Hints for code from other languages, on their own `hint:` line: `elif`, `def`,
+    `function`, `x++`, `x += 1`, `if x = 5`, `null`, `None`, `True`, `;`, `#`, `'text'`,
+    `import`, `switch`, `const`, `int x`, `echo` and more.
+  - A mistake inside a function shows the calls that led there: `in tax(), called at line 9`.
+    Repeated calls are one line (`999 times`), and at most 4 lines are shown.
+  - Colours in the terminal: red `error`, grey line numbers, green hints. Off in files and pipes,
+    and with `NO_COLOR`.
 
 ### Changed
 
+- `print price` now gives the example with your own name: `print(price)`.
 - `read`, `write`, `append`, `lines`, `exists`, `number`, `split`, `join`, `trim`, `upper` and
   `lower` are now built in, so they can't be used as names.
 

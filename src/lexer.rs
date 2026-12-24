@@ -325,6 +325,18 @@ fn tokenize_lines(text: &str) -> Result<Vec<Token>, ZunoError> {
         if let Some(hint) = hint {
             return Err(ZunoError::new(pos, hint));
         }
+        let other = match c {
+            ';' => Some(("Zuno doesn't use ';'", "just start a new line")),
+            '#' => Some((
+                "Zuno doesn't use '#'",
+                "notes start with //, like: // the total",
+            )),
+            '\'' => Some(("text needs double quotes in Zuno", "write \"hi\", not 'hi'")),
+            _ => None,
+        };
+        if let Some((message, hint)) = other {
+            return Err(ZunoError::new(pos, message).hint(hint));
+        }
 
         // One-character tokens.
         let single = match c {
@@ -679,6 +691,9 @@ mod tests {
         assert_eq!(error("!done").message, "use 'not' instead of '!'");
         // A single `&` is still just an unknown character.
         assert_eq!(error("2 & 3").message, "unexpected character '&'");
+        assert_eq!(error("let x = 1;").hint.unwrap(), "just start a new line");
+        assert!(error("x # note").hint.unwrap().contains("//"));
+        assert_eq!(error("'hi'").message, "text needs double quotes in Zuno");
     }
 
     // ---- text ----

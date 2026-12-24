@@ -8,15 +8,17 @@
 
 mod error;
 mod files;
+mod hints;
 mod interpreter;
 mod lexer;
 mod number;
 mod parser;
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use error::Paint;
 use interpreter::Interpreter;
 use lexer::TokenKind;
 use parser::Stmt;
@@ -118,7 +120,8 @@ fn run_file(path: &str) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let _ = stdout.flush();
-            eprintln!("{}", error.with_code(&source));
+            let paint = colours(io::stderr().is_terminal());
+            eprintln!("{}", error.with_code_painted(&source, paint));
             ExitCode::FAILURE
         }
     }
@@ -166,7 +169,26 @@ enum Reply {
 /// a block `{ }` spans lines). The interpreter remembers variables and
 /// functions from earlier input. Kept separate from the keyboard and screen
 /// so it is easy to test.
+/// Colours only on a screen that shows them, and never when the user
+/// asks for none (the NO_COLOR setting, see no-color.org). The old Windows
+/// console shows colour codes as strange symbols, so on Windows only
+/// Windows Terminal, the VS Code terminal and Git Bash get colours.
+fn colours(terminal: bool) -> Paint {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let shows_colours = !cfg!(windows) || set("WT_SESSION") || set("TERM_PROGRAM") || set("TERM");
+    if terminal && shows_colours && !set("NO_COLOR") {
+        Paint::Colour
+    } else {
+        Paint::Plain
+    }
+}
+
+#[cfg(test)]
 fn respond(interpreter: &mut Interpreter, input: &str) -> Reply {
+    respond_painted(interpreter, input, Paint::Plain)
+}
+
+fn respond_painted(interpreter: &mut Interpreter, input: &str, paint: Paint) -> Reply {
     // Only the newline at the end is removed: spaces at the start stay,
     // so error positions match what the user sees on the screen.
     let input = input.trim_end_matches(['\n', '\r']);
@@ -179,9 +201,9 @@ fn respond(interpreter: &mut Interpreter, input: &str) -> Reply {
     let several_lines = input.contains('\n');
     let describe = |error: error::ZunoError| {
         if several_lines {
-            error.to_string()
+            error.long_without_code(paint)
         } else {
-            error.short()
+            error.short_painted(paint)
         }
     };
     let program = match lexer::tokenize(input).and_then(|tokens| parser::parse(&tokens)) {
@@ -235,6 +257,7 @@ fn prompt() {
     let mut line = String::new();
     let mut waiting = String::new(); // lines of a block that is still open
     let mut interpreter = Interpreter::new();
+    let paint = colours(io::stdout().is_terminal());
 
     loop {
         print!(
@@ -267,7 +290,7 @@ fn prompt() {
         }
         let typed = std::mem::take(&mut waiting);
 
-        match respond(&mut interpreter, &typed) {
+        match respond_painted(&mut interpreter, &typed, paint) {
             Reply::Say(lines) => {
                 for text in lines {
                     println!("{text}");

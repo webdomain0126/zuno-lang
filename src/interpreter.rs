@@ -25,6 +25,7 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::error::{Pos, ZunoError};
 use crate::files;
+use crate::hints;
 use crate::lexer::quoted;
 use crate::number::{self, Number};
 use crate::parser::{BinaryOp, Expr, Function, LogicOp, Stmt};
@@ -722,7 +723,8 @@ impl Interpreter {
         self.in_function = saved_in_function;
         self.scopes = saved_scopes;
 
-        match flow? {
+        // A mistake inside the function also tells where it was called.
+        match flow.map_err(|e| e.called_from(name, pos))? {
             Flow::Return(value) => Ok(value),
             Flow::Next => Ok(None),
         }
@@ -1050,6 +1052,9 @@ impl Interpreter {
             .visible()
             .flat_map(|scope| scope.keys().map(String::as_str))
             .collect();
+        if let Some((message, hint)) = hints::value_word(name) {
+            return ZunoError::new(pos, message).hint(hint);
+        }
         let message = match closest(name, known.into_iter()) {
             Some(close) => format!("'{name}' doesn't exist. Did you mean '{close}'?"),
             None => format!("'{name}' doesn't exist. Create it first, like: let {name} = 0"),
@@ -1723,8 +1728,39 @@ print(first_over(50))";
         let code = "let tax = 0.15\nfn f(x) {\n  return x * tax\n}\nprint(f(100))";
         assert_eq!(
             error(code),
-            "error at 14: 'tax' is outside this function. A function only sees what you give it: add 'tax' to its parameters"
+            "error at 14: 'tax' is outside this function. A function only sees what you give it: add 'tax' to its parameters\n  in f()"
         );
+    }
+
+    #[test]
+    fn mistakes_inside_functions_show_the_calls() {
+        let code = "fn f(a) {\n  return a / 0\n}\nfn g() {\n  return f(3) + 1\n}\nprint(g())";
+        let program = parse(&tokenize(code).unwrap()).unwrap();
+        let mut z = Interpreter::new();
+        let mut error = None;
+        for stmt in &program {
+            if let Err(e) = z.execute(stmt, &mut |_| {}) {
+                error = Some(e);
+                break;
+            }
+        }
+        let error = error.expect("a mistake");
+        let names: Vec<_> = error
+            .trace
+            .iter()
+            .map(|c| (c.name.as_str(), c.pos.line))
+            .collect();
+        // Innermost first: f was called on line 5, g on line 7.
+        assert_eq!(names, [("f", 5), ("g", 7)]);
+    }
+
+    #[test]
+    fn values_from_other_languages_get_a_hint() {
+        let e = parse(&tokenize("let y = null").unwrap()).unwrap();
+        let mut z = Interpreter::new();
+        let error = z.execute(&e[0], &mut |_| {}).unwrap_err();
+        assert_eq!(error.message, "Zuno has no 'null'");
+        assert!(error.hint.unwrap().contains("real value"));
     }
 
     #[test]

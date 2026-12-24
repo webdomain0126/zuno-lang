@@ -148,6 +148,20 @@ error at line 5, col 7: 'prise' doesn't exist. Did you mean 'price'?
     |       ^
 ```
 
+Code from other languages gets a hint, and a mistake inside a function shows where it was called:
+
+```
+error at line 3, col 3: Zuno doesn't know 'elif'
+  3 | } elif x > 2 {
+    |   ^
+  hint: use 'else if', right after the '}', like: } else if x > 2 {
+
+error at line 2, col 12: division by zero
+  2 |   return price / count
+    |            ^
+  in average(), called at line 9
+```
+
 Other examples: `'tax' is fixed (made with let). Use var if it should change.`,
 `'price' already exists`, `division by zero`, `'if' needs true or false, but got a number (5)`,
 `'plus' needs 2 values (a, b), but got 1`, `lists start at 1 in Zuno: use prices[1] for the first item`,
@@ -184,7 +198,7 @@ Why Zuno looks the way it does: see [DESIGN.md](DESIGN.md).
 - [x] Text: `"Hello"`, joining with `+`, `text()` and `len()`
 - [x] **v0.1** release: downloads for Windows, Linux and macOS
 - [x] **v0.2**: lists, `sum` / `min` / `max` / `has` / `sort` / `round`, long lists over several lines
-- [ ] **v0.3** (Apr 2027): reading and writing files, text tools (done in `main`, not released yet), better errors
+- [ ] **v0.3** (Apr 2027): reading and writing files, text tools, better errors (done in `main`, not released yet)
 - [ ] **v0.4** (Jun 2027): maps (key → value), modules (`use`)
 - [ ] **v0.5** (Sep 2027): optional types (`let x: number`)
 - [ ] **v1.0** (Dec 2027): a faster engine, a docs website, stable

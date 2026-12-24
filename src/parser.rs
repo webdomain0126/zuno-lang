@@ -37,6 +37,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::error::{Pos, ZunoError};
+use crate::hints;
 use crate::lexer::{KEYWORDS, Token, TokenKind, quoted};
 use crate::number::{self, Number};
 
@@ -463,9 +464,14 @@ impl Parser<'_> {
                 self.advance();
                 if !self.peek_is(&TokenKind::LeftParen) {
                     let pos = self.peek().map_or(token.pos, |t| t.pos);
+                    // `print price` gives the example with its own name.
+                    let example = match self.peek().map(|t| &t.kind) {
+                        Some(TokenKind::Name(name)) => format!("print({name})"),
+                        _ => "print(total)".to_string(),
+                    };
                     return Err(ZunoError::new(
                         pos,
-                        "expected '(' after print, like: print(total)",
+                        format!("expected '(' after print, like: {example}"),
                     ));
                 }
                 let value = self.bracketed()?;
@@ -520,6 +526,9 @@ impl Parser<'_> {
                 })
             }
             _ => {
+                if let Some(error) = self.other_language(&token) {
+                    return Err(error);
+                }
                 let value = self.expression()?;
                 if self.peek_is(&TokenKind::Equals)
                     && let Some((name, indexes, pos)) = item_target(&value)
@@ -543,6 +552,15 @@ impl Parser<'_> {
         self.advance(); // `if`
         let condition = self.value_after("if")?;
         let then = self.block()?;
+
+        // `} elif x > 2 {` from Python, `} elsif` from Ruby and Perl.
+        if let Some(t) = self.peek()
+            && let TokenKind::Name(word) = &t.kind
+            && matches!(word.as_str(), "elif" | "elsif" | "elseif")
+            && let Some((message, hint)) = hints::statement_word(word, None)
+        {
+            return Err(ZunoError::new(t.pos, message).hint(hint));
+        }
 
         // `else` must be on the same line as the `}`.
         if !self.peek_is(&TokenKind::Else) {
@@ -717,10 +735,60 @@ impl Parser<'_> {
         })))
     }
 
+    /// An instruction written the way another language would write it,
+    /// like `def tax(p) {`, `x++` or `x += 2`. Only code that is already a
+    /// mistake gets here, so a name like `case` or `say` still works.
+    fn other_language(&self, token: &Token) -> Option<ZunoError> {
+        let TokenKind::Name(word) = &token.kind else {
+            return None;
+        };
+        let next = self.tokens.get(self.next + 1)?;
+        let after = self.tokens.get(self.next + 2).map(|t| &t.kind);
+        let line_ends = |kind: Option<&TokenKind>| matches!(kind, None | Some(TokenKind::Newline));
+
+        // `x++` `x--` `x += 2` `x -= 2` `x *= 2` `x /= 2`
+        let sign = match next.kind {
+            TokenKind::Plus => Some("+"),
+            TokenKind::Minus => Some("-"),
+            TokenKind::Star => Some("*"),
+            TokenKind::Slash => Some("/"),
+            _ => None,
+        };
+        if let Some(sign) = sign {
+            let op = match after {
+                Some(TokenKind::Equals) => format!("{sign}="),
+                Some(kind) if *kind == next.kind && matches!(sign, "+" | "-") => {
+                    // `x - -3` is fine: only `x--` at the end of a line.
+                    if !line_ends(self.tokens.get(self.next + 3).map(|t| &t.kind)) {
+                        return None;
+                    }
+                    format!("{sign}{sign}")
+                }
+                _ => return None,
+            };
+            let (message, hint) = hints::short_change(word, &op);
+            return Some(ZunoError::new(next.pos, message).hint(hint));
+        }
+
+        // `def tax(p) {`, `elif x > 2 {`, `switch x {`, `import math`...
+        let name = match &next.kind {
+            TokenKind::Name(name) => Some(name.as_str()),
+            TokenKind::Text(_) | TokenKind::Number(_) | TokenKind::LeftBrace => None,
+            _ => return None,
+        };
+        let (message, hint) = hints::statement_word(word, name)?;
+        Some(ZunoError::new(token.pos, message).hint(hint))
+    }
+
     /// `{` new line, instructions, `}`
     fn block(&mut self) -> Result<Vec<Stmt>, ZunoError> {
         let open = match self.peek() {
             Some(t) if t.kind == TokenKind::LeftBrace => t.clone(),
+            // `if x = 5 {`: one `=` gives a value, two compare.
+            Some(t) if t.kind == TokenKind::Equals => {
+                return Err(ZunoError::new(t.pos, "'=' gives a value to a name")
+                    .hint("use == to compare, like: if x == 5"));
+            }
             Some(t) => {
                 return Err(ZunoError::new(
                     t.pos,
@@ -1728,5 +1796,62 @@ print(menu)";
         assert!(error(&too_long).message.starts_with("too long"));
         let items = vec!["1"; 4999].join(",\n");
         assert!(parse(&tokenize(&format!("[\n{items}\n]")).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn instructions_from_other_languages_get_a_hint() {
+        let hint = |code: &str| {
+            let e = error(code);
+            (e.message, e.hint.unwrap_or_default())
+        };
+        assert_eq!(
+            hint("def tax(p) {\n}"),
+            (
+                "Zuno doesn't know 'def'".to_string(),
+                "use 'fn' to make a function, like: fn tax(...) {".to_string()
+            )
+        );
+        assert_eq!(
+            hint("if x > 1 {\n} elif x > 0 {\n}").0,
+            "Zuno doesn't know 'elif'"
+        );
+        assert_eq!(
+            hint("if x = 5 {\n}").1,
+            "use == to compare, like: if x == 5"
+        );
+        assert_eq!(hint("while x = 5 {\n}").0, "'=' gives a value to a name");
+        assert_eq!(
+            hint("x++"),
+            (
+                "Zuno has no '++'".to_string(),
+                "write it in full: x = x + 1".to_string()
+            )
+        );
+        assert_eq!(
+            hint("count -= 2").1,
+            "write it in full: count = count - ..."
+        );
+        assert_eq!(hint("import math").0, "Zuno has no 'import'");
+        assert_eq!(hint("switch x {\n}").1, "use if ... else if ... else");
+        assert_eq!(hint("echo \"hi\"").1, "use print, like: print(\"hi\")");
+        assert_eq!(hint("puts total").1, "use print, like: print(total)");
+        assert_eq!(hint("int n = 5").0, "Zuno doesn't write types like 'int'");
+    }
+
+    #[test]
+    fn hints_never_change_good_code() {
+        // `x - -3` is a real calculation, and `case` is a fine name.
+        assert!(parse(&tokenize("x - -3").unwrap()).is_ok());
+        assert!(parse(&tokenize("let case = 1\ncase + 2").unwrap()).is_ok());
+        // A word with no hint keeps the usual message.
+        assert!(error("price tax").hint.is_none());
+    }
+
+    #[test]
+    fn print_examples_use_the_real_name() {
+        assert_eq!(
+            error("print price").message,
+            "expected '(' after print, like: print(price)"
+        );
     }
 }

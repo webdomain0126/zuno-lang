@@ -1,0 +1,113 @@
+//! Help for people who know other languages: words and symbols from
+//! Python, JavaScript, C and others, with what to write in Zuno instead.
+//!
+//! These only change the error message for code that is already a
+//! mistake. They never make other code a mistake.
+
+/// A word from another language used as a value, like `null` or `True`.
+/// Gives back the message and the hint.
+pub fn value_word(word: &str) -> Option<(String, String)> {
+    let found = |m: &str, h: &str| Some((m.to_string(), h.to_string()));
+    match word {
+        "null" | "nil" | "None" | "undefined" | "NULL" | "Nothing" => found(
+            &format!("Zuno has no '{word}'"),
+            "every name needs a real value, like 0 or \"\"",
+        ),
+        "True" | "TRUE" => found(&format!("Zuno doesn't know '{word}'"), "write true"),
+        "False" | "FALSE" => found(&format!("Zuno doesn't know '{word}'"), "write false"),
+        _ => None,
+    }
+}
+
+/// A word from another language at the start of an instruction, like
+/// `def tax(p) {` or `elif x > 2 {`. `next` is the name that comes after
+/// it, if there is one (`tax` in `def tax`).
+pub fn statement_word(word: &str, next: Option<&str>) -> Option<(String, String)> {
+    let name = next.unwrap_or("x");
+    let unknown = format!("Zuno doesn't know '{word}'");
+    let hint = match word {
+        "def" | "func" | "function" | "fun" | "sub" => {
+            format!("use 'fn' to make a function, like: fn {name}(...) {{")
+        }
+        "elif" | "elsif" | "elseif" => {
+            "use 'else if', right after the '}', like: } else if x > 2 {".to_string()
+        }
+        "const" | "val" => {
+            format!("use 'let' for a value that never changes, like: let {name} = 0")
+        }
+        "int" | "float" | "double" | "string" | "str" | "bool" | "char" | "long" | "auto" => {
+            return Some((
+                format!("Zuno doesn't write types like '{word}'"),
+                format!("just write: let {name} = ... (or var if it changes)"),
+            ));
+        }
+        "switch" | "match" | "case" => "use if ... else if ... else".to_string(),
+        "import" | "include" | "require" | "using" | "from" => {
+            return Some((
+                format!("Zuno has no '{word}'"),
+                "everything Zuno has is built in: just use it".to_string(),
+            ));
+        }
+        "echo" | "puts" | "println" | "printf" | "say" => {
+            let example = next.map_or("\"hi\"".to_string(), str::to_string);
+            format!("use print, like: print({example})")
+        }
+        "foreach" => "use for, like: for p in prices {".to_string(),
+        "until" | "loop" | "do" | "repeat" => "use while, like: while x < 10 {".to_string(),
+        _ => return None,
+    };
+    Some((unknown, hint))
+}
+
+/// `x++`, `x += 2` and friends. `op` is the symbol, like `++` or `+=`.
+pub fn short_change(name: &str, op: &str) -> (String, String) {
+    let sign = &op[..1];
+    let amount = if op.ends_with('=') { "..." } else { "1" };
+    (
+        format!("Zuno has no '{op}'"),
+        format!("write it in full: {name} = {name} {sign} {amount}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_from_other_languages() {
+        assert_eq!(value_word("null").unwrap().0, "Zuno has no 'null'");
+        assert_eq!(value_word("True").unwrap().1, "write true");
+        assert_eq!(value_word("False").unwrap().1, "write false");
+        assert_eq!(value_word("price"), None);
+    }
+
+    #[test]
+    fn instructions_from_other_languages() {
+        let (message, hint) = statement_word("def", Some("tax")).unwrap();
+        assert_eq!(message, "Zuno doesn't know 'def'");
+        assert_eq!(hint, "use 'fn' to make a function, like: fn tax(...) {");
+        assert!(statement_word("elif", None).unwrap().1.contains("else if"));
+        assert!(
+            statement_word("int", Some("n"))
+                .unwrap()
+                .1
+                .contains("let n =")
+        );
+        assert_eq!(statement_word("price", Some("x")), None);
+    }
+
+    #[test]
+    fn short_changes() {
+        assert_eq!(
+            short_change("x", "++"),
+            (
+                "Zuno has no '++'".to_string(),
+                "write it in full: x = x + 1".to_string()
+            )
+        );
+        assert_eq!(
+            short_change("total", "*=").1,
+            "write it in full: total = total * ..."
+        );
+    }
+}
