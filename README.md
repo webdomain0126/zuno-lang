@@ -2,7 +2,7 @@
 
 **Zuno** is a small, friendly programming language, written in Rust by Tisa Akhter.
 
-> Status: **v0.2.0**: lists and list tools. Zuno is young: it is great for learning and small
+> Status: **v0.3.0**: files, text tools and better errors. Zuno is young: it is great for learning and small
 > scripts, and it will grow a version at a time. See [CHANGELOG.md](CHANGELOG.md).
 
 The goal: code that reads easily like **Python**, with optional types like **TypeScript**,
@@ -68,7 +68,7 @@ Or open the `zuno>` prompt and type code line by line:
 
 ```
 cargo run
-Zuno 0.2.0 — type code, or "exit" to quit
+Zuno 0.3.0 — type code, or "exit" to quit
 zuno> let price = 120
 zuno> price * 3
 360
@@ -198,7 +198,7 @@ Why Zuno looks the way it does: see [DESIGN.md](DESIGN.md).
 - [x] Text: `"Hello"`, joining with `+`, `text()` and `len()`
 - [x] **v0.1** release: downloads for Windows, Linux and macOS
 - [x] **v0.2**: lists, `sum` / `min` / `max` / `has` / `sort` / `round`, long lists over several lines
-- [ ] **v0.3** (Apr 2027): reading and writing files, text tools, better errors (done in `main`, not released yet)
+- [x] **v0.3**: reading and writing files, text tools, better errors (hints for other languages, colours)
 - [ ] **v0.4** (Jun 2027): maps (key → value), modules (`use`)
 - [ ] **v0.5** (Sep 2027): optional types (`let x: number`)
 - [ ] **v1.0** (Dec 2027): a faster engine, a docs website, stable

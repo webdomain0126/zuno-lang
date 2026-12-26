@@ -2,7 +2,7 @@
 
 All notable changes to Zuno are listed here.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-25
 
 ### Added
 
