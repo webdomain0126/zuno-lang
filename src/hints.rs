@@ -69,6 +69,23 @@ pub fn short_change(name: &str, op: &str) -> (String, String) {
     )
 }
 
+/// `prices.apple`, `cart.push(5)`, `name.length`: Zuno uses tools like
+/// `len(name)` and brackets like `prices["apple"]` instead of dots.
+pub fn dot(name: &str, word: &str) -> (String, String) {
+    let hint = match word {
+        "push" | "append" | "add" => format!("use add({name}, ...)"),
+        "length" | "len" | "size" | "count" => format!("use len({name})"),
+        "keys" | "values" | "sort" | "upper" | "lower" | "trim" => format!("use {word}({name})"),
+        "remove" => format!("use remove({name}, ...)"),
+        "contains" | "includes" | "has" | "has_key" => format!("use has({name}, ...)"),
+        "split" | "join" => format!("use {word}({name}, ...)"),
+        "toUpperCase" => format!("use upper({name})"),
+        "toLowerCase" => format!("use lower({name})"),
+        _ => format!("to look up a name in a map, write {name}[\"{word}\"]"),
+    };
+    ("Zuno doesn't use '.' after a name".to_string(), hint)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +111,16 @@ mod tests {
                 .contains("let n =")
         );
         assert_eq!(statement_word("price", Some("x")), None);
+    }
+
+    #[test]
+    fn dots_from_other_languages() {
+        assert_eq!(dot("cart", "push").1, "use add(cart, ...)");
+        assert_eq!(dot("name", "length").1, "use len(name)");
+        assert_eq!(
+            dot("prices", "apple").1,
+            "to look up a name in a map, write prices[\"apple\"]"
+        );
     }
 
     #[test]

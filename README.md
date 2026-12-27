@@ -111,6 +111,11 @@ zuno> exit
 | `exists("notes.txt")` | is the file there? |
 | `number("120")`, `split("a,b", ",")`, `join(list, ", ")` | text to a number; cut text; join text |
 | `trim(" hi ")`, `upper("hi")`, `lower("HI")` | remove spaces; capitals; small letters |
+| `let prices = {"apple": 120, "pear": 80}` | a map: a name (text) for each value (`{}` is an empty map) |
+| `prices["apple"]` | the value for a name |
+| `stock["kiwi"] = 5`, `remove(stock, "kiwi")` | add or change, and remove, in a `var` map |
+| `keys(prices)`, `values(prices)` | the names, or the values, as a list |
+| `for fruit in prices { ... }` | once for each name, in the order they were added |
 | `// a note` | a comment: Zuno ignores it |
 
 One instruction per line, with no `;`. Inside `[ ]` and `( )`, an instruction can go over
@@ -199,7 +204,7 @@ Why Zuno looks the way it does: see [DESIGN.md](DESIGN.md).
 - [x] **v0.1** release: downloads for Windows, Linux and macOS
 - [x] **v0.2**: lists, `sum` / `min` / `max` / `has` / `sort` / `round`, long lists over several lines
 - [x] **v0.3**: reading and writing files, text tools, better errors (hints for other languages, colours)
-- [ ] **v0.4** (Jun 2027): maps (key → value), modules (`use`)
+- [ ] **v0.4** (Jun 2027): maps (key → value) (done in `main`, not released yet), modules (`use`)
 - [ ] **v0.5** (Sep 2027): optional types (`let x: number`)
 - [ ] **v1.0** (Dec 2027): a faster engine, a docs website, stable
 

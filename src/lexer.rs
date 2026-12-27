@@ -8,6 +8,7 @@
 use std::fmt;
 
 use crate::error::{Pos, ZunoError};
+use crate::hints;
 use crate::number::{self, Number};
 
 /// The kinds of token Zuno understands.
@@ -75,6 +76,8 @@ pub enum TokenKind {
     RightBracket,
     /// `,`
     Comma,
+    /// `:` (between a name and its value in a map: `{"apple": 120}`)
+    Colon,
     /// `..` (a range, like `1..5`)
     DotDot,
     /// `+`
@@ -133,6 +136,7 @@ impl fmt::Display for TokenKind {
             TokenKind::LeftBracket => write!(f, "["),
             TokenKind::RightBracket => write!(f, "]"),
             TokenKind::Comma => write!(f, ","),
+            TokenKind::Colon => write!(f, ":"),
             TokenKind::DotDot => write!(f, ".."),
             TokenKind::Plus => write!(f, "+"),
             TokenKind::Minus => write!(f, "-"),
@@ -171,13 +175,19 @@ pub fn tokenize(text: &str) -> Result<Vec<Token>, ZunoError> {
 /// closed: that is said at the bracket, not somewhere later.
 fn join_bracket_lines(tokens: Vec<Token>) -> Result<Vec<Token>, ZunoError> {
     let mut open: Vec<&Token> = Vec::new(); // brackets not closed yet
-    let mut joined = Vec::with_capacity(tokens.len());
+    let mut joined: Vec<Token> = Vec::with_capacity(tokens.len());
     let mut skipped_line = false;
     for token in &tokens {
         match token.kind {
             TokenKind::Newline if !open.is_empty() => {
                 skipped_line = true;
                 continue;
+            }
+            // The `}` that closes a map, not a block.
+            TokenKind::RightBrace
+                if open.last().is_some_and(|t| t.kind == TokenKind::LeftBrace) =>
+            {
+                open.pop();
             }
             TokenKind::Let
             | TokenKind::Var
@@ -198,6 +208,11 @@ fn join_bracket_lines(tokens: Vec<Token>) -> Result<Vec<Token>, ZunoError> {
                 ));
             }
             TokenKind::LeftParen | TokenKind::LeftBracket => open.push(token),
+            // A `{` where a value is expected starts a map, which may go
+            // over several lines like a list. Any other `{` starts a block.
+            TokenKind::LeftBrace if !open.is_empty() || starts_value(joined.last()) => {
+                open.push(token)
+            }
             TokenKind::RightParen | TokenKind::RightBracket => {
                 open.pop();
             }
@@ -207,6 +222,24 @@ fn join_bracket_lines(tokens: Vec<Token>) -> Result<Vec<Token>, ZunoError> {
         joined.push(token.clone());
     }
     Ok(joined)
+}
+
+/// Is a value expected after this token? Then a `{` there starts a map:
+/// `let prices = {`, `print({`, `[{`, `, {`, `"a": {`, `return {`, `== {`.
+fn starts_value(previous: Option<&Token>) -> bool {
+    matches!(
+        previous.map(|t| &t.kind),
+        Some(
+            TokenKind::Equals
+                | TokenKind::LeftParen
+                | TokenKind::LeftBracket
+                | TokenKind::Comma
+                | TokenKind::Colon
+                | TokenKind::Return
+                | TokenKind::EqualEqual
+                | TokenKind::NotEqual
+        )
+    )
 }
 
 /// Cuts text into tokens, keeping every new line.
@@ -352,6 +385,7 @@ fn tokenize_lines(text: &str) -> Result<Vec<Token>, ZunoError> {
             '[' => Some(TokenKind::LeftBracket),
             ']' => Some(TokenKind::RightBracket),
             ',' => Some(TokenKind::Comma),
+            ':' => Some(TokenKind::Colon),
             '<' => Some(TokenKind::Less),
             '>' => Some(TokenKind::Greater),
             _ => None,
@@ -428,6 +462,23 @@ fn tokenize_lines(text: &str) -> Result<Vec<Token>, ZunoError> {
         // A dot right after a number like `1.2` means a second dot: `1.2.3`.
         if c == '.' && i > 0 && chars[i - 1].is_ascii_digit() {
             return Err(ZunoError::new(pos, "a number can have only one '.'"));
+        }
+
+        // `prices.apple`, `cart.push(5)`, `name.length`: dots from other
+        // languages, right after a name.
+        if c == '.'
+            && let Some(Token {
+                kind: TokenKind::Name(name),
+                ..
+            }) = tokens.last()
+            && chars.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            let word: String = chars[i + 1..]
+                .iter()
+                .take_while(|c| is_name_char(**c))
+                .collect();
+            let (message, hint) = hints::dot(name, &word);
+            return Err(ZunoError::new(pos, message).hint(hint));
         }
 
         // A number must start with a digit: `.5` is not allowed.
@@ -694,6 +745,19 @@ mod tests {
         assert_eq!(error("let x = 1;").hint.unwrap(), "just start a new line");
         assert!(error("x # note").hint.unwrap().contains("//"));
         assert_eq!(error("'hi'").message, "text needs double quotes in Zuno");
+        // Dots after a name, from other languages.
+        let dot = error("cart.push(5)");
+        assert_eq!(dot.message, "Zuno doesn't use '.' after a name");
+        assert_eq!(dot.hint.unwrap(), "use add(cart, ...)");
+        assert_eq!(
+            error("print(prices.apple)").hint.unwrap(),
+            "to look up a name in a map, write prices[\"apple\"]"
+        );
+        // Numbers and ranges still work as before.
+        assert_eq!(
+            error(".5").message,
+            "a number must start with a digit (write 0.5, not .5)"
+        );
     }
 
     // ---- text ----

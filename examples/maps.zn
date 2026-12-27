@@ -1,0 +1,25 @@
+// Maps: a name for each value, like a small dictionary.
+
+var stock = {
+    "apple": 12,
+    "pear": 5,
+    "kiwi": 0,
+}
+
+// Change one, add one, remove one.
+stock["pear"] = stock["pear"] + 10
+stock["mango"] = 7
+remove(stock, "kiwi")
+
+for fruit in stock {
+    print(fruit + ": " + text(stock[fruit]))
+}
+
+print("Fruits: " + text(len(stock)))
+print("In total: " + text(sum(values(stock))))
+
+if has(stock, "kiwi") {
+    print("We have kiwis")
+} else {
+    print("No kiwis today")
+}

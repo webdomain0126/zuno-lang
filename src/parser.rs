@@ -129,7 +129,13 @@ pub enum Expr {
     },
     /// A list: `[120, 250, 80]`. `pos` is where the `[` is.
     List { items: Vec<Expr>, pos: Pos },
-    /// One item of a list: `prices[1]`. `pos` is where the `[` is.
+    /// A map: `{"apple": 120, "pear": 80}`. `pos` is where the `{` is.
+    Map {
+        entries: Vec<(Expr, Expr)>,
+        pos: Pos,
+    },
+    /// One item of a list or map: `prices[1]`, `prices["apple"]`. `pos`
+    /// is where the `[` is.
     Item {
         list: Box<Expr>,
         index: Box<Expr>,
@@ -148,7 +154,8 @@ impl Expr {
             | Expr::Negate { pos, .. }
             | Expr::Not { pos, .. }
             | Expr::Call { pos, .. }
-            | Expr::List { pos, .. } => *pos,
+            | Expr::List { pos, .. }
+            | Expr::Map { pos, .. } => *pos,
             Expr::Binary { left, .. } | Expr::Logic { left, .. } => left.start(),
             Expr::Item { list, .. } => list.start(),
         }
@@ -179,6 +186,11 @@ impl fmt::Display for Expr {
             Expr::List { items, .. } => {
                 let items: Vec<String> = items.iter().map(|i| i.to_string()).collect();
                 write!(f, "[{}]", items.join(", "))
+            }
+            Expr::Map { entries, .. } => {
+                let entries: Vec<String> =
+                    entries.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+                write!(f, "{{{}}}", entries.join(", "))
             }
             Expr::Item { list, index, .. } => write!(f, "{list}[{index}]"),
         }
@@ -882,7 +894,10 @@ impl Parser<'_> {
 
     /// The value after a word or symbol; the line must not end before it.
     fn value_after(&mut self, word: &str) -> Result<Expr, ZunoError> {
-        if self.peek().is_none() || self.peek_is(&TokenKind::LeftBrace) {
+        // After `=`, a `{` starts a map. After `if`, `while` and `in`, it
+        // would start the block, so the value is missing.
+        let block_next = word != "=" && self.peek_is(&TokenKind::LeftBrace);
+        if self.peek().is_none() || block_next {
             return Err(ZunoError::new(
                 self.end_pos(),
                 format!("expected a value after '{word}'"),
@@ -1156,7 +1171,69 @@ impl Parser<'_> {
         }
     }
 
-    /// A number, true/false, text, a name, a call, a list, or `( ... )`.
+    /// A map: `{"apple": 120, "pear": 80}` or `{}`. The next token must be `{`.
+    fn map(&mut self) -> Result<Expr, ZunoError> {
+        let open = self.peek().cloned().expect("callers check for '{'");
+        self.advance();
+        self.enter(open.pos)?;
+        let result = self.map_entries(&open);
+        self.depth -= 1;
+        Ok(Expr::Map {
+            entries: result?,
+            pos: open.pos,
+        })
+    }
+
+    fn map_entries(&mut self, open: &Token) -> Result<Vec<(Expr, Expr)>, ZunoError> {
+        let mut entries = Vec::new();
+        if self.peek_is(&TokenKind::RightBrace) {
+            self.advance();
+            return Ok(entries);
+        }
+        loop {
+            let key = self.expression()?;
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::Colon => {
+                    self.advance();
+                }
+                Some(t) => {
+                    return Err(ZunoError::new(
+                        t.pos,
+                        format!(
+                            "expected ':' between a name and its value, like: {{\"apple\": 120}}, found '{}'",
+                            t.kind
+                        ),
+                    ));
+                }
+                None => return Err(ZunoError::new(open.pos, "this '{' is never closed")),
+            }
+            let value = self.expression()?;
+            entries.push((key, value));
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::Comma => {
+                    self.advance();
+                    // A comma after the last pair is fine: `{"a": 1,}`.
+                    if self.peek_is(&TokenKind::RightBrace) {
+                        self.advance();
+                        return Ok(entries);
+                    }
+                }
+                Some(t) if t.kind == TokenKind::RightBrace => {
+                    self.advance();
+                    return Ok(entries);
+                }
+                Some(t) => {
+                    return Err(ZunoError::new(
+                        t.pos,
+                        format!("expected ',' or '}}', found '{}'", t.kind),
+                    ));
+                }
+                None => return Err(ZunoError::new(open.pos, "this '{' is never closed")),
+            }
+        }
+    }
+
+    /// A number, true/false, text, a name, a call, a list, a map, or `( ... )`.
     fn atom(&mut self) -> Result<Expr, ZunoError> {
         let Some(token) = self.peek().cloned() else {
             // The line ended where a value was needed.
@@ -1208,6 +1285,7 @@ impl Parser<'_> {
             }
             TokenKind::LeftParen => self.bracketed(),
             TokenKind::LeftBracket => self.list(),
+            TokenKind::LeftBrace => self.map(),
             TokenKind::RightParen
                 if self.previous().is_none_or(|t| t.kind == TokenKind::Newline) =>
             {
@@ -1853,5 +1931,46 @@ print(menu)";
             error("print price").message,
             "expected '(' after print, like: print(price)"
         );
+    }
+
+    #[test]
+    fn maps() {
+        assert_eq!(
+            show("let m = {\"a\": 1, \"b\": 2}"),
+            "let m = {\"a\": 1, \"b\": 2}"
+        );
+        assert_eq!(show("let m = {}"), "let m = {}");
+        // Over several lines, with a comma after the last pair.
+        assert_eq!(
+            show("let m = {\n  \"a\": 1,\n  \"b\": 2,\n}"),
+            "let m = {\"a\": 1, \"b\": 2}"
+        );
+        // A map in a condition, followed by the block.
+        assert_eq!(
+            show("if m == {\"a\": 1} {\n  print(1)\n}"),
+            "if (m == {\"a\": 1}) { print(1) }"
+        );
+        assert_eq!(
+            show("print({\"a\": [1]}[\"a\"][1])"),
+            "print({\"a\": [1]}[\"a\"][1])"
+        );
+    }
+
+    #[test]
+    fn map_mistakes() {
+        assert_eq!(
+            error("let m = {\"a\" 1}").message,
+            "expected ':' between a name and its value, like: {\"apple\": 120}, found '1'"
+        );
+        assert_eq!(
+            error("let m = {\"a\": 1 \"b\": 2}").message,
+            "expected ',' or '}', found '\"b\"'"
+        );
+        assert_eq!(
+            error("let m = {\n  \"a\": 1\nprint(m)").message,
+            "this '{' is never closed"
+        );
+        // A block still needs its value first.
+        assert_eq!(error("if {\n}").message, "expected a value after 'if'");
     }
 }

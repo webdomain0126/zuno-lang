@@ -131,6 +131,32 @@ Other details:
   see. Text on its own is still shown without quotes.
 - Lists can't be joined with `+` or compared with `<` yet; `==` and `!=` compare items.
 
+## Maps
+
+Decided together in v0.4:
+
+1. **`{"apple": 120, "pear": 80}`**, written like JSON, Python and JavaScript, which most
+   people have already seen. `{}` is an empty map. A `{` where a value is expected (after `=`,
+   `(`, `[`, `,`, `:`, `return`, `==` or `!=`) starts a map; anywhere else it starts a block, as
+   before. So a map can also go over several lines, like a list.
+2. **`prices["apple"]`**: the same brackets as lists. A missing name is a mistake that says how
+   to check first, never a silent "nothing": *there is no "kiwi" in 'prices'*, with the hint
+   *use has(prices, "kiwi") to check first*.
+3. **`let` and `var` as always.** In a `var` map, `stock["kiwi"] = 5` adds the name, or changes
+   its value if it is already there. A `let` map can't change.
+4. **The same tools as lists**: `len`, `has` and `remove` work on maps too, and `keys(m)` and
+   `values(m)` give lists. So `sum(values(stock))` adds up a map. `add` is only for lists: a
+   map needs a name, so it says *to add to a map, write: stock["name"] = value*.
+5. **Names are text.** `{1: 2}` is a mistake. `{apple: 120}` (from JavaScript) gets a hint:
+   *names in a map need quotes*. A variable can still be a name: `{fruit: 80}` uses the value
+   of `fruit`, if there is one. A name can be in a map only once.
+6. **One kind of value per map**, like lists. An empty map takes its kind from the first value.
+7. **The order they were added**, also for `keys`, `values` and `for name in m`. It is easy to
+   predict, and Python does the same.
+8. **Like lists**: maps are copied (`var b = a` never changes `a`), `==` compares names and
+   values (in any order), and `print` shows `{"apple": 120, "pear": 80}`. Lists and maps can go
+   inside each other, up to 200 levels together.
+
 ## More built-ins
 
 Decided together in v0.2: `sum`, `min`, `max`, `has`, `sort` and `round`, all in the same

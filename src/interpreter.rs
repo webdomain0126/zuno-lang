@@ -20,6 +20,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use indexmap::IndexMap;
+
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
@@ -38,6 +40,9 @@ pub enum Value {
     Text(String),
     /// A list. Shared inside until one copy changes (`Rc::make_mut`).
     List(Rc<List>),
+    /// A map from names (text) to values, in the order they were added.
+    /// Shared inside like a list.
+    Map(Rc<Map>),
 }
 
 /// The items of a list, and how deep lists go inside it (`[1]` is 1 deep,
@@ -66,6 +71,38 @@ impl List {
     }
 }
 
+/// The names and values of a map, in the order they were added, and how
+/// deep lists and maps go inside it.
+#[derive(Debug, Clone)]
+pub struct Map {
+    entries: IndexMap<String, Value>,
+    depth: usize,
+}
+
+/// Two maps are equal when they have the same names with the same values,
+/// in any order.
+impl PartialEq for Map {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Map {
+    fn new(entries: IndexMap<String, Value>) -> Self {
+        let depth = 1 + entries.values().map(Value::depth).max().unwrap_or(0);
+        Map { entries, depth }
+    }
+
+    fn update_depth(&mut self) {
+        self.depth = 1 + self.entries.values().map(Value::depth).max().unwrap_or(0);
+    }
+
+    /// The kind of the values, if there are any: a map holds one kind.
+    fn first(&self) -> Option<&Value> {
+        self.entries.values().next()
+    }
+}
+
 /// How deep lists may go inside each other, so a loop like
 /// `x = [x]` cannot crash Zuno.
 pub const MAX_LIST_DEPTH: usize = 200;
@@ -73,7 +110,9 @@ pub const MAX_LIST_DEPTH: usize = 200;
 fn too_deep(pos: Pos) -> ZunoError {
     ZunoError::new(
         pos,
-        format!("too deep: lists can go at most {MAX_LIST_DEPTH} levels inside each other"),
+        format!(
+            "too deep: lists and maps can go at most {MAX_LIST_DEPTH} levels inside each other"
+        ),
     )
 }
 
@@ -97,6 +136,17 @@ impl Value {
                     .collect();
                 format!("[{}]", items.join(", "))
             }
+            Value::Map(map) => {
+                let entries: Vec<String> = map
+                    .entries
+                    .iter()
+                    .map(|(name, value)| match value {
+                        Value::Text(t) => format!("{}: {}", quoted(name), quoted(t)),
+                        other => format!("{}: {}", quoted(name), other.show()),
+                    })
+                    .collect();
+                format!("{{{}}}", entries.join(", "))
+            }
         }
     }
 
@@ -107,6 +157,7 @@ impl Value {
             Value::Bool(_) => "true/false",
             Value::Text(_) => "text",
             Value::List(_) => "a list",
+            Value::Map(_) => "a map",
         }
     }
 
@@ -117,19 +168,21 @@ impl Value {
             Value::Bool(_) => "true/false values",
             Value::Text(_) => "text",
             Value::List(_) => "lists",
+            Value::Map(_) => "maps",
         }
     }
 
-    /// How deep lists go inside this value: 0 for a number, true/false or
-    /// text.
+    /// How deep lists and maps go inside this value: 0 for a number,
+    /// true/false or text.
     fn depth(&self) -> usize {
         match self {
             Value::List(list) => list.depth,
+            Value::Map(map) => map.depth,
             _ => 0,
         }
     }
 
-    /// Are both values the same kind (number, true/false, text, list)?
+    /// Are both values the same kind (number, true/false, text, list, map)?
     fn same_kind(&self, other: &Value) -> bool {
         std::mem::discriminant(self) == std::mem::discriminant(other)
     }
@@ -163,9 +216,12 @@ enum Flow {
 /// - files (only in the program's folder): `read`, `write`, `append`,
 ///   `lines`, `exists`
 /// - text: `number("12.5")`, `split`, `join`, `trim`, `upper`, `lower`
-pub const BUILT_IN: [&str; 21] = [
+/// - maps: `keys(prices)` and `values(prices)` give back lists; `len`,
+///   `has` and `remove` work on maps too
+pub const BUILT_IN: [&str; 23] = [
     "text", "len", "add", "remove", "sum", "min", "max", "has", "sort", "round", "read", "write",
-    "append", "lines", "exists", "number", "split", "join", "trim", "upper", "lower",
+    "append", "lines", "exists", "number", "split", "join", "trim", "upper", "lower", "keys",
+    "values",
 ];
 
 /// The most decimals `round` can keep.
@@ -390,19 +446,21 @@ impl Interpreter {
                 }
                 // The rounds use the list as it is now: changing the list
                 // inside the loop does not change the rounds.
-                let items = match self.evaluate(list, show)? {
-                    Value::List(items) => items,
+                // A map gives its names, in order: `for name in prices`.
+                let items: Vec<Value> = match self.evaluate(list, show)? {
+                    Value::List(items) => items.items.clone(),
+                    Value::Map(map) => map.entries.keys().cloned().map(Value::Text).collect(),
                     other => {
                         return Err(ZunoError::new(
                             list.start(),
                             format!(
-                                "'for ... in' needs a list (like: for p in prices) or a range (like: 1..5), but got {}",
+                                "'for ... in' needs a list (like: for p in prices), a map, or a range (like: 1..5), but got {}",
                                 other.kind()
                             ),
                         ));
                     }
                 };
-                for item in items.items.iter() {
+                for item in &items {
                     let mut scope = Scope::new();
                     scope.insert(
                         name.clone(),
@@ -611,6 +669,61 @@ impl Interpreter {
                     values.push(value);
                 }
                 Ok(Value::List(Rc::new(List::new(values))))
+            }
+
+            Expr::Map { entries, .. } => {
+                let mut map: IndexMap<String, Value> = IndexMap::with_capacity(entries.len());
+                for (key, value) in entries {
+                    // `{apple: 120}` from JavaScript: names need quotes here.
+                    if let Expr::Variable { name, pos } = key
+                        && !self.is_known(name)
+                    {
+                        return Err(
+                            ZunoError::new(*pos, format!("'{name}' doesn't exist")).hint(format!(
+                                "names in a map need quotes, like: {{\"{name}\": ...}}"
+                            )),
+                        );
+                    }
+                    let name = match self.evaluate(key, show)? {
+                        Value::Text(t) => t,
+                        other => {
+                            return Err(ZunoError::new(
+                                key.start(),
+                                format!(
+                                    "the names in a map must be text, like \"apple\", but this is {}",
+                                    other.kind()
+                                ),
+                            ));
+                        }
+                    };
+                    let value_pos = value.start();
+                    let value = self.evaluate(value, show)?;
+                    if let Some((first_name, first)) = map.first()
+                        && !first.same_kind(&value)
+                    {
+                        return Err(ZunoError::new(
+                            value_pos,
+                            format!(
+                                "a map holds one kind of value: {} is {}, but {} is {}",
+                                quoted(first_name),
+                                first.kind(),
+                                quoted(&name),
+                                value.kind()
+                            ),
+                        ));
+                    }
+                    if value.depth() >= MAX_LIST_DEPTH {
+                        return Err(too_deep(value_pos));
+                    }
+                    if map.contains_key(&name) {
+                        return Err(ZunoError::new(
+                            key.start(),
+                            format!("{} is in this map twice", quoted(&name)),
+                        ));
+                    }
+                    map.insert(name, value);
+                }
+                Ok(Value::Map(Rc::new(Map::new(map))))
             }
 
             Expr::Item { list, index, pos } => {
@@ -883,6 +996,41 @@ impl Interpreter {
                 }
                 return Ok(Some(Value::Text(parts.join(&sep))));
             }
+            "keys" | "values" => {
+                let Value::Map(map) = value else {
+                    return Err(ZunoError::new(
+                        at,
+                        format!(
+                            "'{name}' needs a map, like: {name}(prices), but got {}",
+                            value.kind()
+                        ),
+                    ));
+                };
+                let items: Vec<Value> = if name == "keys" {
+                    map.entries.keys().cloned().map(Value::Text).collect()
+                } else {
+                    map.entries.values().cloned().collect()
+                };
+                return Ok(Some(Value::List(Rc::new(List::new(items)))));
+            }
+            "has" if matches!(value, Value::Map(_)) => {
+                let Value::Map(map) = value else {
+                    unreachable!("checked above")
+                };
+                let key = self.evaluate(&args[1], show)?;
+                // A name that isn't text can't be in a map: simply false.
+                let found = matches!(&key, Value::Text(t) if map.entries.contains_key(t));
+                return Ok(Some(Value::Bool(found)));
+            }
+            "sum" | "min" | "max" | "sort" if matches!(value, Value::Map(_)) => {
+                let label = list_label(&args[0]);
+                let label = label.trim_matches('\'');
+                return Err(
+                    ZunoError::new(at, format!("'{name}' needs a list, but got a map")).hint(
+                        format!("use {name}(values({label})) or {name}(keys({label}))"),
+                    ),
+                );
+            }
             "sum" | "min" | "max" | "sort" | "has" => {
                 let Value::List(list) = value else {
                     return Err(ZunoError::new(
@@ -920,9 +1068,15 @@ impl Interpreter {
             ("len", Value::List(list)) => Ok(Some(Value::Number(Number::from_integer(
                 list.items.len().into(),
             )))),
+            ("len", Value::Map(map)) => Ok(Some(Value::Number(Number::from_integer(
+                map.entries.len().into(),
+            )))),
             (_, other) => Err(ZunoError::new(
                 args[0].start(),
-                format!("'{name}' needs text or a list, but got {}", other.kind()),
+                format!(
+                    "'{name}' needs text, a list or a map, but got {}",
+                    other.kind()
+                ),
             )),
         }
     }
@@ -951,6 +1105,37 @@ impl Interpreter {
         self.changeable(list_name, *list_pos)?;
         let second = self.evaluate(&args[1], show)?;
         let variable = self.find_mut(list_name).expect("checked by changeable");
+        if let Value::Map(map) = &mut variable.value {
+            if name == "add" {
+                return Err(ZunoError::new(
+                    *list_pos,
+                    format!("'add' is for lists, but '{list_name}' is a map"),
+                )
+                .hint(format!(
+                    "to add to a map, write: {list_name}[\"name\"] = value"
+                )));
+            }
+            let Value::Text(key) = &second else {
+                return Err(ZunoError::new(
+                    args[1].start(),
+                    format!(
+                        "'remove' needs a name (text) for a map, like: remove({list_name}, \"apple\"), but got {}",
+                        second.kind()
+                    ),
+                ));
+            };
+            if !map.entries.contains_key(key) {
+                return Err(missing_name(
+                    key,
+                    &format!("'{list_name}'"),
+                    args[1].start(),
+                ));
+            }
+            let map = Rc::make_mut(map);
+            map.entries.shift_remove(key);
+            map.update_depth();
+            return Ok(());
+        }
         let Value::List(list) = &mut variable.value else {
             return Err(ZunoError::new(
                 *list_pos,
@@ -1243,18 +1428,83 @@ fn item(
     index_pos: Pos,
     pos: Pos,
 ) -> Result<Value, ZunoError> {
+    if let Value::Map(map) = list {
+        let key = map_key(index, label, index_pos)?;
+        return match map.entries.get(&key) {
+            Some(value) => Ok(value.clone()),
+            None => Err(missing_name(&key, label, index_pos)),
+        };
+    }
     let Value::List(list) = list else {
         let what = if label == "the list" { "this" } else { label };
         return Err(ZunoError::new(
             pos,
             format!(
-                "'[ ]' picks an item from a list, but {what} is {}",
+                "'[ ]' picks an item from a list or a map, but {what} is {}",
                 list.kind()
             ),
         ));
     };
+    if let Value::Text(t) = index {
+        return Err(list_by_name(t, label, index_pos));
+    }
     let at = position(index, list.items.len(), label, index_pos)?;
     Ok(list.items[at].clone())
+}
+
+/// The name used to look something up in a map: it must be text.
+fn map_key(index: &Value, label: &str, pos: Pos) -> Result<String, ZunoError> {
+    match index {
+        Value::Text(t) => Ok(t.clone()),
+        other => {
+            let example = if label == "the list" {
+                "prices"
+            } else {
+                label.trim_matches('\'')
+            };
+            Err(ZunoError::new(
+                pos,
+                format!(
+                    "a map is looked up by name (text), like {example}[\"apple\"], but this is {}",
+                    other.kind()
+                ),
+            ))
+        }
+    }
+}
+
+/// `there is no "kiwi" in 'prices'`, with how to check first.
+fn missing_name(name: &str, label: &str, pos: Pos) -> ZunoError {
+    let what = if label == "the list" {
+        "this map"
+    } else {
+        label
+    };
+    let example = if label == "the list" {
+        "map"
+    } else {
+        label.trim_matches('\'')
+    };
+    ZunoError::new(pos, format!("there is no {} in {what}", quoted(name))).hint(format!(
+        "use has({example}, {}) to check first",
+        quoted(name)
+    ))
+}
+
+/// `prices["apple"]` on a list: lists are looked up by item number.
+fn list_by_name(name: &str, label: &str, pos: Pos) -> ZunoError {
+    let example = if label == "the list" {
+        "list"
+    } else {
+        label.trim_matches('\'')
+    };
+    ZunoError::new(
+        pos,
+        format!(
+            "a list is looked up by item number, like {example}[1], not by a name like {}",
+            quoted(name)
+        ),
+    )
 }
 
 /// `name[1][2] = value`: changes one item, deep inside if needed. The new
@@ -1271,12 +1521,50 @@ fn set_item(
         return Ok(());
     };
     let kind = target.kind();
+    if let Value::Map(map) = target {
+        let key = map_key(index, &label, *index_pos)?;
+        if indexes.len() + value.depth() > MAX_LIST_DEPTH {
+            return Err(too_deep(*index_pos));
+        }
+        if rest.is_empty() {
+            // A new name is added; an old one gets a new value. Either way
+            // the map keeps one kind of value.
+            let old = map.entries.get(&key).or(map.first());
+            if let Some(old) = old
+                && !old.same_kind(&value)
+            {
+                return Err(ZunoError::new(
+                    *index_pos,
+                    format!(
+                        "{label} holds {}, so it can't take {} (a map holds one kind of value)",
+                        old.kinds(),
+                        value.kind()
+                    ),
+                ));
+            }
+            let map = Rc::make_mut(map);
+            map.entries.insert(key, value);
+            map.update_depth();
+            return Ok(());
+        }
+        if !map.entries.contains_key(&key) {
+            return Err(missing_name(&key, &label, *index_pos));
+        }
+        let map = Rc::make_mut(map);
+        let inner = map.entries.get_mut(&key).expect("checked above");
+        set_item(inner, name, rest, value)?;
+        map.update_depth();
+        return Ok(());
+    }
     let Value::List(list) = target else {
         return Err(ZunoError::new(
             *index_pos,
-            format!("'[ ]' picks an item from a list, but {label} is {kind}"),
+            format!("'[ ]' picks an item from a list or a map, but {label} is {kind}"),
         ));
     };
+    if let Value::Text(t) = index {
+        return Err(list_by_name(t, &label, *index_pos));
+    }
     let at = position(index, list.items.len(), &label, *index_pos)?;
     let items = &list.items;
     if rest.is_empty() && !items[at].same_kind(&value) {
@@ -1924,7 +2212,7 @@ plu"
         assert_eq!(calc("len(\"ঢাকা\")"), "4"); // letters, not bytes
         assert_eq!(
             error("len(5)"),
-            "error at 5: 'len' needs text or a list, but got a number"
+            "error at 5: 'len' needs text, a list or a map, but got a number"
         );
         assert_eq!(
             error("len(\"a\", \"b\")"),
@@ -2030,11 +2318,11 @@ for i in 1..2 {
         );
         assert_eq!(
             error(&format!("{code}prices[\"a\"]")),
-            "error at 8: an item number must be a number, but got text"
+            "error at 8: a list is looked up by item number, like prices[1], not by a name like \"a\""
         );
         assert_eq!(
             error("let x = 5\nx[1]"),
-            "error at 2: '[ ]' picks an item from a list, but 'x' is a number"
+            "error at 2: '[ ]' picks an item from a list or a map, but 'x' is a number"
         );
     }
 
@@ -2119,7 +2407,7 @@ print(cart)";
         );
         assert_eq!(
             error("var x = 1\nx[1] = 5"),
-            "error at 3: '[ ]' picks an item from a list, but 'x' is a number"
+            "error at 3: '[ ]' picks an item from a list or a map, but 'x' is a number"
         );
         assert_eq!(
             error("nope[1] = 5"),
@@ -2177,7 +2465,7 @@ print(c)";
         );
         assert_eq!(
             error("for x in 5 {\n}"),
-            "error at 10: 'for ... in' needs a list (like: for p in prices) or a range (like: 1..5), but got a number"
+            "error at 10: 'for ... in' needs a list (like: for p in prices), a map, or a range (like: 1..5), but got a number"
         );
         assert_eq!(
             error("let p = 1\nfor p in [1] {\n}"),
@@ -2257,7 +2545,7 @@ for i in 1..1000 {
 }";
         assert_eq!(
             on_big_stack(move || error(code)),
-            "error at 10: too deep: lists can go at most 200 levels inside each other"
+            "error at 10: too deep: lists and maps can go at most 200 levels inside each other"
         );
         // Exactly 200 deep is fine.
         let code = "var x = []\nfor i in 1..199 {\n  x = [x]\n}\nlen(x)";
@@ -2536,5 +2824,173 @@ print(exists(\"nope.txt\"))";
                 format!("error at 5: '{name}' is built into Zuno: choose another name")
             );
         }
+    }
+
+    // ---- maps ----
+
+    #[test]
+    fn maps_look_up_by_name() {
+        let code =
+            "let prices = {\"apple\": 120, \"pear\": 80}\nprint(prices[\"apple\"])\nprint(prices)";
+        assert_eq!(calc(code), "120\n{\"apple\": 120, \"pear\": 80}");
+        assert_eq!(calc("print({})"), "{}");
+        // Text values keep their quotes, like in a list.
+        assert_eq!(calc("print({\"day\": \"Sat\"})"), "{\"day\": \"Sat\"}");
+    }
+
+    #[test]
+    fn maps_over_several_lines() {
+        let code = "let prices = {\n    \"apple\": 120,\n    \"pear\": 80,\n}\nprint(len(prices))";
+        assert_eq!(calc(code), "2");
+        // A map inside a list, and a list inside a map.
+        assert_eq!(
+            calc("let shop = [{\"a\": [1, 2]}, {\"b\": [3]}]\nprint(shop[2][\"b\"][1])"),
+            "3"
+        );
+    }
+
+    #[test]
+    fn missing_names_explain_how_to_check() {
+        assert_eq!(
+            error("let prices = {\"apple\": 120}\nprint(prices[\"kiwi\"])"),
+            "error at 14: there is no \"kiwi\" in 'prices'\n  hint: use has(prices, \"kiwi\") to check first"
+        );
+        assert_eq!(
+            error("let prices = {\"apple\": 120}\nprint(prices[1])"),
+            "error at 14: a map is looked up by name (text), like prices[\"apple\"], but this is a number"
+        );
+        assert_eq!(
+            error("let p = [1]\nprint(p[\"a\"])"),
+            "error at 9: a list is looked up by item number, like p[1], not by a name like \"a\""
+        );
+    }
+
+    #[test]
+    fn var_maps_add_and_change_let_maps_dont() {
+        let code = "var prices = {\"apple\": 120}\nprices[\"kiwi\"] = 150\nprices[\"apple\"] = 100\nprint(prices)";
+        assert_eq!(calc(code), "{\"apple\": 100, \"kiwi\": 150}");
+        assert_eq!(
+            error("let prices = {\"apple\": 120}\nprices[\"kiwi\"] = 150"),
+            "error at 1: 'prices' is fixed (made with let). Use var if it should change."
+        );
+        // Deep inside: the outer name must exist.
+        assert_eq!(
+            calc("var m = {\"a\": {\"x\": 1}}\nm[\"a\"][\"y\"] = 2\nprint(m)"),
+            "{\"a\": {\"x\": 1, \"y\": 2}}"
+        );
+        assert!(
+            error("var m = {\"a\": {\"x\": 1}}\nm[\"b\"][\"y\"] = 2")
+                .contains("there is no \"b\" in 'm'")
+        );
+    }
+
+    #[test]
+    fn maps_hold_one_kind_of_value() {
+        assert_eq!(
+            error("let m = {\"a\": 1, \"b\": \"x\"}"),
+            "error at 23: a map holds one kind of value: \"a\" is a number, but \"b\" is text"
+        );
+        assert_eq!(
+            error("var m = {\"a\": 1}\nm[\"b\"] = \"x\""),
+            "error at 3: 'm' holds numbers, so it can't take text (a map holds one kind of value)"
+        );
+        // An empty map takes its kind from the first value.
+        assert_eq!(
+            calc("var m = {}\nm[\"a\"] = \"x\"\nprint(m)"),
+            "{\"a\": \"x\"}"
+        );
+    }
+
+    #[test]
+    fn map_names_are_text_and_appear_once() {
+        assert_eq!(
+            error("let m = {1: 2}"),
+            "error at 10: the names in a map must be text, like \"apple\", but this is a number"
+        );
+        assert_eq!(
+            error("let m = {\"a\": 1, \"a\": 2}"),
+            "error at 18: \"a\" is in this map twice"
+        );
+        // From JavaScript: names without quotes.
+        assert_eq!(
+            error("let m = {apple: 120}"),
+            "error at 10: 'apple' doesn't exist\n  hint: names in a map need quotes, like: {\"apple\": ...}"
+        );
+        // A real variable can be a name.
+        assert_eq!(
+            calc("let fruit = \"pear\"\nlet m = {fruit: 80}\nprint(m)"),
+            "{\"pear\": 80}"
+        );
+    }
+
+    #[test]
+    fn map_tools() {
+        let start = "var prices = {\"apple\": 120, \"pear\": 80, \"kiwi\": 150}\n";
+        assert_eq!(calc(&format!("{start}print(len(prices))")), "3");
+        assert_eq!(
+            calc(&format!("{start}print(has(prices, \"pear\"))")),
+            "true"
+        );
+        assert_eq!(calc(&format!("{start}print(has(prices, 5))")), "false");
+        assert_eq!(
+            calc(&format!("{start}print(keys(prices))")),
+            "[\"apple\", \"pear\", \"kiwi\"]"
+        );
+        assert_eq!(
+            calc(&format!("{start}print(values(prices))")),
+            "[120, 80, 150]"
+        );
+        assert_eq!(calc(&format!("{start}print(sum(values(prices)))")), "350");
+        // Removing keeps the order of the rest.
+        assert_eq!(
+            calc(&format!("{start}remove(prices, \"pear\")\nprint(prices)")),
+            "{\"apple\": 120, \"kiwi\": 150}"
+        );
+        assert_eq!(
+            error(&format!("{start}remove(prices, \"plum\")")),
+            "error at 16: there is no \"plum\" in 'prices'\n  hint: use has(prices, \"plum\") to check first"
+        );
+        assert_eq!(
+            error(&format!("{start}add(prices, 5)")),
+            "error at 5: 'add' is for lists, but 'prices' is a map\n  hint: to add to a map, write: prices[\"name\"] = value"
+        );
+        assert_eq!(
+            error(&format!("{start}print(sum(prices))")),
+            "error at 11: 'sum' needs a list, but got a map\n  hint: use sum(values(prices)) or sum(keys(prices))"
+        );
+        assert_eq!(
+            error("print(keys([1]))"),
+            "error at 12: 'keys' needs a map, like: keys(prices), but got a list"
+        );
+    }
+
+    #[test]
+    fn for_goes_through_the_names_in_order() {
+        let code = "let prices = {\"pear\": 80, \"apple\": 120}\nfor fruit in prices {\n    print(fruit + \": \" + text(prices[fruit]))\n}";
+        assert_eq!(calc(code), "pear: 80\napple: 120");
+    }
+
+    #[test]
+    fn maps_are_copied_and_compared_by_content() {
+        let code = "var a = {\"x\": 1}\nvar b = a\nb[\"x\"] = 2\nprint(a)\nprint(b)";
+        assert_eq!(calc(code), "{\"x\": 1}\n{\"x\": 2}");
+        // The order doesn't matter for ==.
+        assert_eq!(
+            calc("print({\"a\": 1, \"b\": 2} == {\"b\": 2, \"a\": 1})"),
+            "true"
+        );
+        assert_eq!(calc("print({\"a\": 1} != {\"a\": 2})"), "true");
+        assert_eq!(
+            error("print({\"a\": 1} == [1])"),
+            "error at 16: can't compare a map with a list"
+        );
+    }
+
+    #[test]
+    fn keys_and_values_are_built_in() {
+        assert_eq!(
+            error("let keys = 1"),
+            "error at 5: 'keys' is built into Zuno: choose another name"
+        );
     }
 }

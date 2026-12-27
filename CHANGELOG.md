@@ -2,6 +2,25 @@
 
 All notable changes to Zuno are listed here.
 
+## [Unreleased]
+
+### Added
+
+- **Maps:** `{"apple": 120, "pear": 80}`, a name (text) for each value, in the order they were
+  added. `prices["apple"]` looks a value up, and `stock["kiwi"] = 5` adds or changes one in a
+  `var` map. `len`, `has` and `remove` work on maps; `keys(m)` and `values(m)` give lists; `for
+  name in m` goes through the names. Maps hold one kind of value, are copied like lists, and
+  `==` compares their contents in any order. Maps can go over several lines, like lists.
+- A missing name explains how to check first: `there is no "kiwi" in 'prices'` with the hint
+  `use has(prices, "kiwi") to check first`.
+- Hints for dots from other languages: `cart.push(5)` → `use add(cart, ...)`, `name.length` →
+  `use len(name)`, `prices.apple` → `prices["apple"]`.
+- `examples/maps.zn`.
+
+### Changed
+
+- `keys` and `values` are now built in, so they can't be used as names.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
