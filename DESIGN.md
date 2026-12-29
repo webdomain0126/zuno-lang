@@ -157,6 +157,36 @@ Decided together in v0.4:
    values (in any order), and `print` shows `{"apple": 120, "pear": 80}`. Lists and maps can go
    inside each other, up to 200 levels together.
 
+## Modules
+
+Decided together in v0.4:
+
+1. **`use tools`** uses `tools.zn` from the program's folder; `use shop/tools` uses one from a
+   folder inside it. No quotes and no `.zn`, and mistakes like `use "tools.zn"` or
+   `use tools.zn` get a hint. Every `use` is relative to the program's folder, also inside a
+   used file.
+2. **Functions and `let` values are shared.** Never `var`: a value that another file can change
+   would be confusing. (As everywhere in Zuno, a function sees only its parameters, so a shared
+   value is for the program that uses it.)
+3. **Called directly**: `with_tax(120)`, not `tools.with_tax(120)`. If two files have the same
+   name, that is a mistake that says where each one comes from, never a silent winner.
+4. **A used file has only `fn`, `let` and `use`.** Using a file never runs a hidden `print` or
+   loop.
+5. **`use` lines go at the top**, so a reader sees at once what a file needs.
+6. **Safe like files**: only files in the program's folder (`..` can't be written, and links
+   that point outside are refused); each file is loaded once; two files that use each other get
+   a clear mistake instead of loading forever.
+
+A mistake in a used file shows that file's name and line, and the calls that led there say
+which file each call is in:
+
+```
+error in tools.zn at line 8, col 18: division by zero
+  8 |     return total / people
+    |                  ^
+  in share(), called at line 3
+```
+
 ## More built-ins
 
 Decided together in v0.2: `sum`, `min`, `max`, `has`, `sort` and `round`, all in the same

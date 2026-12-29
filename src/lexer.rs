@@ -40,6 +40,8 @@ pub enum TokenKind {
     In,
     /// `fn`: creates a function.
     Fn,
+    /// `use`: uses another file's functions and values.
+    Use,
     /// `return`: gives a value back from a function.
     Return,
     /// `true`
@@ -118,6 +120,7 @@ impl fmt::Display for TokenKind {
             TokenKind::For => write!(f, "for"),
             TokenKind::In => write!(f, "in"),
             TokenKind::Fn => write!(f, "fn"),
+            TokenKind::Use => write!(f, "use"),
             TokenKind::Return => write!(f, "return"),
             TokenKind::True => write!(f, "true"),
             TokenKind::False => write!(f, "false"),
@@ -150,9 +153,9 @@ impl fmt::Display for TokenKind {
 }
 
 /// Words with a special meaning, which cannot be used as names.
-pub const KEYWORDS: [&str; 15] = [
+pub const KEYWORDS: [&str; 16] = [
     "let", "var", "print", "if", "else", "while", "for", "in", "fn", "return", "true", "false",
-    "and", "or", "not",
+    "and", "or", "not", "use",
 ];
 
 /// Cuts code into tokens, or explains the first mistake.
@@ -197,6 +200,7 @@ fn join_bracket_lines(tokens: Vec<Token>) -> Result<Vec<Token>, ZunoError> {
             | TokenKind::While
             | TokenKind::For
             | TokenKind::Fn
+            | TokenKind::Use
             | TokenKind::Return
             | TokenKind::RightBrace
                 if skipped_line =>
@@ -447,6 +451,7 @@ fn tokenize_lines(text: &str) -> Result<Vec<Token>, ZunoError> {
                 "for" => TokenKind::For,
                 "in" => TokenKind::In,
                 "fn" => TokenKind::Fn,
+                "use" => TokenKind::Use,
                 "return" => TokenKind::Return,
                 "true" => TokenKind::True,
                 "false" => TokenKind::False,
@@ -477,6 +482,14 @@ fn tokenize_lines(text: &str) -> Result<Vec<Token>, ZunoError> {
                 .iter()
                 .take_while(|c| is_name_char(**c))
                 .collect();
+            // `use tools.zn`: the file name is enough.
+            let after_use = tokens.len() >= 2 && tokens[tokens.len() - 2].kind == TokenKind::Use;
+            if after_use && word == "zn" {
+                return Err(
+                    ZunoError::new(pos, "'use' takes the file name without '.zn'")
+                        .hint(format!("write: use {name}")),
+                );
+            }
             let (message, hint) = hints::dot(name, &word);
             return Err(ZunoError::new(pos, message).hint(hint));
         }
@@ -753,6 +766,9 @@ mod tests {
             error("print(prices.apple)").hint.unwrap(),
             "to look up a name in a map, write prices[\"apple\"]"
         );
+        let zn = error("use tools.zn");
+        assert_eq!(zn.message, "'use' takes the file name without '.zn'");
+        assert_eq!(zn.hint.unwrap(), "write: use tools");
         // Numbers and ranges still work as before.
         assert_eq!(
             error(".5").message,

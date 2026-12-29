@@ -1,0 +1,10 @@
+// A bill that uses the shop's tools.
+use tools
+
+let prices = {"apple": 120, "pear": 80}
+
+print(shop_name)
+for fruit in prices {
+    print(fruit + ": " + text(with_tax(prices[fruit])))
+}
+print("Pear with 10% off: " + text(discount(prices["pear"], 10)))

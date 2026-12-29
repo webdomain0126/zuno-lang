@@ -45,7 +45,7 @@ pub fn statement_word(word: &str, next: Option<&str>) -> Option<(String, String)
         "import" | "include" | "require" | "using" | "from" => {
             return Some((
                 format!("Zuno has no '{word}'"),
-                "everything Zuno has is built in: just use it".to_string(),
+                format!("to use another file, write: use {name}"),
             ));
         }
         "echo" | "puts" | "println" | "printf" | "say" => {

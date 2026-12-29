@@ -25,12 +25,13 @@ use indexmap::IndexMap;
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
-use crate::error::{Pos, ZunoError};
+use crate::error::{Pos, SourceFile, ZunoError};
 use crate::files;
 use crate::hints;
+use crate::lexer;
 use crate::lexer::quoted;
 use crate::number::{self, Number};
-use crate::parser::{BinaryOp, Expr, Function, LogicOp, Stmt};
+use crate::parser::{self, BinaryOp, Expr, Function, LogicOp, Stmt};
 
 /// A Zuno value.
 #[derive(Debug, Clone, PartialEq)]
@@ -251,6 +252,16 @@ pub struct Interpreter {
     depth: usize,
     /// The program's folder: the only place its files can be.
     folder: PathBuf,
+    /// Files used with `use`, like "tools.zn", with their code. Each is
+    /// loaded once.
+    modules: HashMap<String, Rc<str>>,
+    /// Files being loaded right now, outermost first: to catch two files
+    /// that use each other.
+    loading: Vec<String>,
+    /// The used file whose code is running (None: the program itself).
+    current_file: Option<String>,
+    /// Where the names from used files come from: "tax" → "tools.zn".
+    origins: HashMap<String, String>,
 }
 
 impl Interpreter {
@@ -302,20 +313,145 @@ impl Interpreter {
             return Err(built_in_name(&function.name, function.pos));
         }
         if self.is_known(&function.name) {
-            return Err(ZunoError::new(
-                function.pos,
-                format!("'{}' already exists", function.name),
-            ));
+            return Err(self.clash(&function.name, function.pos));
         }
         self.functions
             .insert(function.name.clone(), Rc::clone(function));
+        if let Some(file) = &self.current_file {
+            self.origins.insert(function.name.clone(), file.clone());
+        }
         Ok(())
+    }
+
+    /// `'tax' already exists`, saying which file it comes from.
+    fn clash(&self, name: &str, pos: Pos) -> ZunoError {
+        let error = ZunoError::new(pos, format!("'{name}' already exists"));
+        match (self.origins.get(name), &self.current_file) {
+            (Some(file), _) => {
+                error.hint(format!("'{name}' comes from {file}: choose another name"))
+            }
+            (None, Some(_)) => error.hint(format!(
+                "the program also has a '{name}': rename one of them"
+            )),
+            (None, None) => error,
+        }
+    }
+
+    // ---- use ----
+
+    /// `use tools`: the functions and `let` values of `tools.zn`, from the
+    /// program's folder (or a folder inside it: `use shop/tools`).
+    fn use_file(
+        &mut self,
+        path: &[String],
+        pos: Pos,
+        show: &mut dyn FnMut(&str),
+    ) -> Result<(), ZunoError> {
+        let name = format!("{}.zn", path.join("/"));
+        if self.modules.contains_key(&name) {
+            return Ok(()); // already used: each file is loaded once
+        }
+        if let Some(start) = self.loading.iter().position(|n| *n == name) {
+            // "a.zn uses b.zn, which uses a.zn"
+            let mut rest: Vec<&str> = self.loading[start + 1..]
+                .iter()
+                .map(String::as_str)
+                .collect();
+            rest.push(&name);
+            return Err(ZunoError::new(
+                pos,
+                format!(
+                    "these files use each other in a circle: {} uses {}",
+                    self.loading[start],
+                    rest.join(", which uses ")
+                ),
+            )
+            .hint("put what they share in a third file, and let both use that one"));
+        }
+        let text: Rc<str> = files::read(&self.folder, &name)
+            .map_err(|message| ZunoError::new(pos, message))?
+            .into();
+
+        self.loading.push(name.clone());
+        let saved = self.current_file.replace(name.clone());
+        let result = self.load(&text, show);
+        self.current_file = saved;
+        self.loading.pop();
+        result.map_err(|e| {
+            e.in_file(Some(SourceFile {
+                name: name.clone(),
+                text: Rc::clone(&text),
+            }))
+        })?;
+        self.modules.insert(name, text);
+        Ok(())
+    }
+
+    /// Runs a used file: its own `use` lines, then its functions, then its
+    /// `let` values. Anything else would run hidden code, so it is a mistake.
+    fn load(&mut self, text: &str, show: &mut dyn FnMut(&str)) -> Result<(), ZunoError> {
+        let program = parser::parse_lines(&lexer::tokenize(text)?)?;
+        for (pos, stmt) in &program {
+            match stmt {
+                Stmt::Use { .. }
+                | Stmt::Fn(_)
+                | Stmt::Let {
+                    can_change: false, ..
+                } => {}
+                Stmt::Let { pos, .. } => {
+                    return Err(ZunoError::new(
+                        *pos,
+                        "a file used with 'use' can't share 'var' values",
+                    )
+                    .hint("use let: values shared between files never change"));
+                }
+                _ => {
+                    return Err(ZunoError::new(
+                        *pos,
+                        "a file used with 'use' can only have fn, let and use",
+                    )
+                    .hint("move this into the program that uses the file"));
+                }
+            }
+        }
+        for (_, stmt) in &program {
+            if let Stmt::Use { path, pos } = stmt {
+                self.use_file(path, *pos, show)?;
+            }
+        }
+        for (_, stmt) in &program {
+            if let Stmt::Fn(function) = stmt {
+                self.define(function)?;
+            }
+        }
+        for (_, stmt) in &program {
+            if let Stmt::Let { name, .. } = stmt {
+                self.execute(stmt, show)?;
+                let file = self.current_file.clone().expect("set by use_file");
+                self.origins.insert(name.clone(), file);
+            }
+        }
+        Ok(())
+    }
+
+    /// The code of a used file, to show the line of a mistake in it.
+    fn source_file(&self, name: &str) -> Option<SourceFile> {
+        // A file still loading isn't in `modules` yet: its mistakes are
+        // placed by use_file instead.
+        self.modules.get(name).map(|text| SourceFile {
+            name: name.to_string(),
+            text: Rc::clone(text),
+        })
     }
 
     // ---- instructions ----
 
     fn run(&mut self, stmt: &Stmt, show: &mut dyn FnMut(&str)) -> Result<Flow, ZunoError> {
         match stmt {
+            Stmt::Use { path, pos } => {
+                self.use_file(path, *pos, show)?;
+                Ok(Flow::Next)
+            }
             Stmt::Let {
                 name,
                 can_change,
@@ -326,7 +462,7 @@ impl Interpreter {
                     return Err(built_in_name(name, *pos));
                 }
                 if self.is_known(name) {
-                    return Err(ZunoError::new(*pos, format!("'{name}' already exists")));
+                    return Err(self.clash(name, *pos));
                 }
                 let value = self.evaluate(value, show)?;
                 self.create(name, value, *can_change);
@@ -828,6 +964,9 @@ impl Interpreter {
         }
 
         // ...then the function runs in its own, separate notebook.
+        // A function from a used file runs as part of that file.
+        let callee_file = self.origins.get(name).cloned();
+        let caller_file = std::mem::replace(&mut self.current_file, callee_file.clone());
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![params]);
         let saved_in_function = std::mem::replace(&mut self.in_function, true);
         self.calls += 1;
@@ -835,9 +974,16 @@ impl Interpreter {
         self.calls -= 1;
         self.in_function = saved_in_function;
         self.scopes = saved_scopes;
+        self.current_file = caller_file;
 
-        // A mistake inside the function also tells where it was called.
-        match flow.map_err(|e| e.called_from(name, pos))? {
+        // A mistake inside the function is in the function's file, and also
+        // tells where it was called.
+        let flow = flow.map_err(|e| {
+            let file = callee_file.as_deref().and_then(|f| self.source_file(f));
+            e.in_file(file)
+                .called_from(name, pos, self.current_file.as_deref())
+        });
+        match flow? {
             Flow::Return(value) => Ok(value),
             Flow::Next => Ok(None),
         }

@@ -2,6 +2,7 @@
 //! interpreter), with the place where it happened.
 
 use std::fmt;
+use std::rc::Rc;
 
 /// A place in the code: line and column, both counting from 1 (for humans).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,19 @@ pub struct ZunoError {
     /// The functions the mistake happened inside, innermost first: each
     /// with the place where it was called.
     pub trace: Vec<Call>,
+    /// The file the mistake is in, when it is a file used with `use`
+    /// (None: the program itself).
+    pub file: Option<Box<SourceFile>>,
+    /// Is `file` decided yet? Only the innermost file counts: a mistake in
+    /// `tools.zn`, called from the program, stays in `tools.zn`.
+    placed: bool,
+}
+
+/// A file used with `use`: its name and its code, to show the line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceFile {
+    pub name: String,
+    pub text: Rc<str>,
 }
 
 /// One function call on the way to a mistake.
@@ -34,6 +48,8 @@ pub struct ZunoError {
 pub struct Call {
     pub name: String,
     pub pos: Pos,
+    /// The file the call is in (None: the program itself).
+    pub file: Option<String>,
 }
 
 /// At most this many calls are listed: a function that calls itself 1000
@@ -73,7 +89,33 @@ impl ZunoError {
             message: message.into(),
             hint: None,
             trace: Vec::new(),
+            file: None,
+            placed: false,
         }
+    }
+
+    /// Notes which file the mistake is in, unless an inner file already
+    /// did. `None` is the program itself.
+    pub fn in_file(mut self, file: Option<SourceFile>) -> Self {
+        if !self.placed {
+            self.file = file.map(Box::new);
+            self.placed = true;
+        }
+        self
+    }
+
+    /// `error at line 3, col 7` or `error in tools.zn at line 3, col 7`.
+    fn where_(&self, paint: Paint) -> String {
+        let place = match &self.file {
+            Some(file) => format!(" in {}", file.name),
+            None => String::new(),
+        };
+        format!(
+            "{}{place} at line {}, col {}",
+            paint.red("error"),
+            self.pos.line,
+            self.pos.col
+        )
     }
 
     /// Adds what to write instead.
@@ -83,11 +125,12 @@ impl ZunoError {
     }
 
     /// Notes that the mistake happened inside the function `name`, called
-    /// at `pos`.
-    pub fn called_from(mut self, name: &str, pos: Pos) -> Self {
+    /// at `pos` in `file` (None: the program itself).
+    pub fn called_from(mut self, name: &str, pos: Pos, file: Option<&str>) -> Self {
         self.trace.push(Call {
             name: name.to_string(),
             pos,
+            file: file.map(str::to_string),
         });
         self
     }
@@ -100,6 +143,11 @@ impl ZunoError {
     }
 
     pub fn short_painted(&self, paint: Paint) -> String {
+        // A mistake in a used file: the prompt line wouldn't help, so the
+        // file's own line is shown.
+        if self.file.is_some() {
+            return self.long_without_code(paint);
+        }
         let mut out = format!(
             "{} at {}: {}",
             paint.red("error"),
@@ -127,6 +175,7 @@ impl ZunoError {
     }
 
     pub fn with_code_painted(&self, source: &str, paint: Paint) -> String {
+        let source = self.file.as_ref().map_or(source, |f| &f.text);
         let code = source.lines().nth(self.pos.line - 1).unwrap_or("");
         let number = self.pos.line.to_string();
         let gutter = " ".repeat(number.len());
@@ -137,16 +186,17 @@ impl ZunoError {
             .map(|c| if c == '\t' { '\t' } else { ' ' })
             .collect();
         let mut out = format!(
-            "{} at line {}, col {}: {}\n  {} {code}\n  {} {before}{}",
-            paint.red("error"),
-            self.pos.line,
-            self.pos.col,
+            "{}: {}\n  {} {code}\n  {} {before}{}",
+            self.where_(paint),
             self.message,
             paint.grey(&format!("{number} |")),
             paint.grey(&format!("{gutter} |")),
             paint.red("^"),
         );
-        self.add_trace(&mut out, |pos| format!(", called at line {}", pos.line));
+        self.add_trace(&mut out, |call| match &call.file {
+            Some(file) => format!(", called at {file} line {}", call.pos.line),
+            None => format!(", called at line {}", call.pos.line),
+        });
         self.add_hint(&mut out, paint);
         out
     }
@@ -154,7 +204,7 @@ impl ZunoError {
     /// `in tax(), called at line 9` for each function, innermost first.
     /// The same call many times in a row (a function calling itself) is
     /// one line: `in count(), called at line 2 (999 times)`.
-    fn add_trace(&self, out: &mut String, place: impl Fn(Pos) -> String) {
+    fn add_trace(&self, out: &mut String, place: impl Fn(&Call) -> String) {
         let mut groups: Vec<(&Call, usize)> = Vec::new();
         for call in &self.trace {
             match groups.last_mut() {
@@ -168,11 +218,7 @@ impl ZunoError {
             } else {
                 String::new()
             };
-            out.push_str(&format!(
-                "\n  in {}(){}{repeat}",
-                call.name,
-                place(call.pos)
-            ));
+            out.push_str(&format!("\n  in {}(){}{repeat}", call.name, place(call)));
         }
         if groups.len() > MAX_TRACE {
             let more: usize = groups[MAX_TRACE..].iter().map(|(_, times)| times).sum();
@@ -198,13 +244,7 @@ impl fmt::Display for ZunoError {
 
 impl ZunoError {
     pub fn long_without_code(&self, paint: Paint) -> String {
-        let mut out = format!(
-            "{} at line {}, col {}: {}",
-            paint.red("error"),
-            self.pos.line,
-            self.pos.col,
-            self.message
-        );
+        let mut out = format!("{}: {}", self.where_(paint), self.message);
         self.add_trace(&mut out, |_| String::new());
         self.add_hint(&mut out, paint);
         out
@@ -235,7 +275,7 @@ mod tests {
     fn hints_and_calls_come_after_the_code() {
         let source = "fn f(a) {\n  return a / 0\n}\nprint(f(3))\n";
         let e = ZunoError::new(Pos::new(2, 12), "division by zero")
-            .called_from("f", Pos::new(4, 7))
+            .called_from("f", Pos::new(4, 7), None)
             .hint("check the number first");
         assert_eq!(
             e.with_code(source),
@@ -252,7 +292,7 @@ mod tests {
     fn long_traces_are_cut_short() {
         let mut e = ZunoError::new(Pos::new(1, 1), "too deep");
         for line in 1..=10 {
-            e = e.called_from("count", Pos::new(line, 1));
+            e = e.called_from("count", Pos::new(line, 1), None);
         }
         let text = e.short();
         assert_eq!(text.matches("in count()").count(), MAX_TRACE);
@@ -263,9 +303,9 @@ mod tests {
     fn repeated_calls_are_one_line() {
         let mut e = ZunoError::new(Pos::new(2, 10), "too deep");
         for _ in 0..999 {
-            e = e.called_from("count", Pos::new(2, 10));
+            e = e.called_from("count", Pos::new(2, 10), None);
         }
-        e = e.called_from("count", Pos::new(4, 7));
+        e = e.called_from("count", Pos::new(4, 7), None);
         assert_eq!(
             e.with_code("fn count(n) {\n  return count(n + 1)\n}\nprint(count(1))"),
             "error at line 2, col 10: too deep\n  2 |   return count(n + 1)\n    |          ^\n  \

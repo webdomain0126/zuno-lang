@@ -625,4 +625,203 @@ print(prices[4])";
         );
         assert!(dir.join("total.txt").exists());
     }
+
+    // ---- v0.4: use ----
+
+    /// A new folder with these files in it.
+    fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("zuno-use-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (file, code) in files {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, code).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Runs `code` as a program in `dir`: the printed lines, or the
+    /// mistake as `zuno run` shows it.
+    fn run_in(dir: PathBuf, code: &str) -> Result<Vec<String>, String> {
+        let mut shown = Vec::new();
+        run_source(code, dir, &mut |l| shown.push(l.to_string()))
+            .map(|_| shown)
+            .map_err(|e| e.with_code(code))
+    }
+
+    const TOOLS: &str = "use shop/rates\n\nfn tax(price) {\n    return price * rate()\n}\n\nfn share(total, people) {\n    return total / people\n}\n\nlet shop_name = \"Tisa's Shop\"\n";
+
+    #[test]
+    fn use_shares_functions_and_let_values() {
+        let dir = project(
+            "basic",
+            &[
+                ("tools.zn", TOOLS),
+                ("shop/rates.zn", "fn rate() {\n    return 0.15\n}\n"),
+            ],
+        );
+        let shown = run_in(dir, "use tools\n\nprint(shop_name)\nprint(tax(200))").unwrap();
+        assert_eq!(shown, ["Tisa's Shop", "30"]);
+    }
+
+    #[test]
+    fn a_file_used_twice_is_loaded_once() {
+        let dir = project(
+            "twice",
+            &[
+                ("tools.zn", "fn one() {\n    return 1\n}\n"),
+                (
+                    "more.zn",
+                    "use tools\nfn two() {\n    return one() + 1\n}\n",
+                ),
+            ],
+        );
+        let shown = run_in(dir, "use tools\nuse more\nuse tools\nprint(two())").unwrap();
+        assert_eq!(shown, ["2"]);
+    }
+
+    #[test]
+    fn mistakes_in_a_used_file_show_that_file() {
+        let dir = project(
+            "mistake",
+            &[
+                ("tools.zn", TOOLS),
+                ("shop/rates.zn", "fn rate() {\n    return 0.15\n}\n"),
+            ],
+        );
+        let error = run_in(dir, "use tools\n\nprint(share(10, 0))").unwrap_err();
+        assert_eq!(
+            error,
+            "error in tools.zn at line 8, col 18: division by zero\n  8 |     return total / people\n    |                  ^\n  in share(), called at line 3"
+        );
+        // A mistake while loading: the line in the used file.
+        let dir = project("broken", &[("broken.zn", "let x = 1 +\n")]);
+        assert!(
+            run_in(dir, "use broken")
+                .unwrap_err()
+                .starts_with("error in broken.zn at line 1, col 11:")
+        );
+    }
+
+    #[test]
+    fn calls_between_files_say_which_file() {
+        let dir = project(
+            "chain",
+            &[
+                ("a.zn", "use b\nfn outer(x) {\n    return inner(x)\n}\n"),
+                ("b.zn", "fn inner(x) {\n    return x / 0\n}\n"),
+            ],
+        );
+        let error = run_in(dir, "use a\nprint(outer(1))").unwrap_err();
+        assert!(error.starts_with("error in b.zn at line 2, col 14: division by zero"));
+        assert!(
+            error.ends_with("  in inner(), called at a.zn line 3\n  in outer(), called at line 2")
+        );
+    }
+
+    #[test]
+    fn files_cant_use_each_other() {
+        let dir = project("circle", &[("a.zn", "use b\n"), ("b.zn", "use a\n")]);
+        let error = run_in(dir, "use a").unwrap_err();
+        assert!(error.starts_with(
+            "error in b.zn at line 1, col 1: these files use each other in a circle: a.zn uses b.zn, which uses a.zn"
+        ));
+    }
+
+    #[test]
+    fn used_files_only_have_fn_let_and_use() {
+        let dir = project(
+            "only",
+            &[
+                ("bad.zn", "fn f() {\n    return 1\n}\nprint(\"hidden\")\n"),
+                ("v.zn", "var count = 1\n"),
+            ],
+        );
+        let error = run_in(dir.clone(), "use bad").unwrap_err();
+        assert!(error.starts_with(
+            "error in bad.zn at line 4, col 1: a file used with 'use' can only have fn, let and use"
+        ));
+        assert!(error.ends_with("hint: move this into the program that uses the file"));
+        let error = run_in(dir, "use v").unwrap_err();
+        assert!(error.contains("a file used with 'use' can't share 'var' values"));
+    }
+
+    #[test]
+    fn the_same_name_twice_is_a_clear_mistake() {
+        let dir = project(
+            "clash",
+            &[(
+                "tools.zn",
+                "fn tax(p) {\n    return p\n}\nlet shop = \"x\"\n",
+            )],
+        );
+        let error = run_in(dir.clone(), "use tools\nfn tax(p) {\n    return 0\n}").unwrap_err();
+        assert!(error.starts_with("error in tools.zn at line 1, col 4: 'tax' already exists"));
+        assert!(error.ends_with("hint: the program also has a 'tax': rename one of them"));
+        let error = run_in(dir, "use tools\nlet shop = 1").unwrap_err();
+        assert!(error.ends_with("hint: 'shop' comes from tools.zn: choose another name"));
+    }
+
+    #[test]
+    fn use_only_reads_the_programs_folder() {
+        let dir = project("missing", &[]);
+        assert!(run_in(dir.clone(), "use nothere").unwrap_err().starts_with(
+            "error at line 1, col 1: can't find 'nothere.zn' in the program's folder"
+        ));
+        // `..` can't even be written after use.
+        assert!(
+            run_in(dir, "use ../secret")
+                .unwrap_err()
+                .contains("expected a file name after 'use'")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn use_cant_follow_a_link_out_of_the_folder() {
+        let outside = project("outside", &[("secret.zn", "let secret = 1\n")]);
+        let dir = project("linked", &[]);
+        std::os::unix::fs::symlink(outside.join("secret.zn"), dir.join("secret.zn")).unwrap();
+        assert!(
+            run_in(dir, "use secret")
+                .unwrap_err()
+                .contains("Zuno can only use files in the program's folder")
+        );
+    }
+
+    #[test]
+    fn use_at_the_prompt_shows_the_used_file() {
+        let dir = project(
+            "prompt",
+            &[("tools.zn", "fn half(x) {\n    return x / 0\n}\n")],
+        );
+        let mut z = Interpreter::in_folder(dir);
+        assert_eq!(respond(&mut z, "use tools"), Reply::Nothing);
+        let Reply::Say(lines) = respond(&mut z, "half(4)") else {
+            panic!("expected an error")
+        };
+        assert_eq!(
+            lines,
+            ["error in tools.zn at line 2, col 14: division by zero\n  in half()"]
+        );
+    }
+
+    #[test]
+    fn the_shop_example_runs() {
+        let dir = project(
+            "example",
+            &[("tools.zn", include_str!("../examples/shop/tools.zn"))],
+        );
+        let shown = run_in(dir, include_str!("../examples/shop/bill.zn")).unwrap();
+        assert_eq!(
+            shown,
+            [
+                "Tisa's Shop",
+                "apple: 138",
+                "pear: 92",
+                "Pear with 10% off: 72"
+            ]
+        );
+    }
 }

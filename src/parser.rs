@@ -263,6 +263,9 @@ pub enum Stmt {
     Fn(Rc<Function>),
     /// `return value`, or just `return`, inside a function.
     Return { value: Option<Expr>, pos: Pos },
+    /// `use tools` or `use shop/tools`: the functions and `let` values of
+    /// `tools.zn`. `path` holds the folder and file names, without `.zn`.
+    Use { path: Vec<String>, pos: Pos },
 }
 
 /// Shows an instruction on one line, the way it would be written
@@ -315,6 +318,7 @@ impl fmt::Display for Stmt {
                 }
             }
             Stmt::While { condition, body } => write!(f, "while {condition} {}", block(body)),
+            Stmt::Use { path, .. } => write!(f, "use {}", path.join("/")),
             Stmt::For {
                 name,
                 start,
@@ -353,6 +357,16 @@ pub const MAX_TOKENS: usize = 10_000;
 /// Builds the list of instructions for some code, or explains the first
 /// mistake.
 pub fn parse(tokens: &[Token]) -> Result<Vec<Stmt>, ZunoError> {
+    Ok(parse_lines(tokens)?
+        .into_iter()
+        .map(|(_, stmt)| stmt)
+        .collect())
+}
+
+/// Like `parse`, with where each top-level instruction starts: a file used
+/// with `use` may only have `fn`, `let` and `use`, and a mistake there
+/// points at the instruction.
+pub fn parse_lines(tokens: &[Token]) -> Result<Vec<(Pos, Stmt)>, ZunoError> {
     check_line_lengths(tokens)?;
     let mut parser = Parser {
         tokens,
@@ -362,14 +376,30 @@ pub fn parse(tokens: &[Token]) -> Result<Vec<Stmt>, ZunoError> {
         in_function: false,
     };
     let mut program = Vec::new();
+    let mut other_code = false; // anything but `use` so far?
 
     loop {
         parser.skip_newlines();
-        if parser.next >= tokens.len() {
+        let Some(start) = tokens.get(parser.next) else {
             break;
-        }
-        program.push(parser.statement()?);
+        };
+        let pos = start.pos;
+        let stmt = parser.statement()?;
         parser.end_of_statement()?;
+        match stmt {
+            // `use` lines come first, so a reader sees at once what a
+            // file needs.
+            Stmt::Use { pos, .. } if other_code => {
+                return Err(ZunoError::new(
+                    pos,
+                    "'use' must be at the top of the file, before other code",
+                )
+                .hint("move this line up, above the rest of the code"));
+            }
+            Stmt::Use { .. } => {}
+            _ => other_code = true,
+        }
+        program.push((pos, stmt));
     }
     Ok(program)
 }
@@ -498,6 +528,7 @@ impl Parser<'_> {
             }
             TokenKind::For => self.for_statement(),
             TokenKind::Fn => self.function(),
+            TokenKind::Use => self.use_statement(&token),
             TokenKind::Return => {
                 if !self.in_function {
                     return Err(ZunoError::new(
@@ -745,6 +776,70 @@ impl Parser<'_> {
             body: body?,
             pos,
         })))
+    }
+
+    /// `use tools` or `use shop/tools`.
+    fn use_statement(&mut self, token: &Token) -> Result<Stmt, ZunoError> {
+        if self.blocks > 0 {
+            return Err(
+                ZunoError::new(token.pos, "'use' can only be at the top of the file")
+                    .hint("move it to the first lines of the file"),
+            );
+        }
+        self.advance(); // the word `use`
+        let mut path = Vec::new();
+        loop {
+            match self.peek().cloned() {
+                Some(Token {
+                    kind: TokenKind::Name(name),
+                    ..
+                }) => {
+                    self.advance();
+                    path.push(name);
+                }
+                // `use "tools.zn"`: quotes and .zn are not needed.
+                Some(Token {
+                    kind: TokenKind::Text(text),
+                    pos,
+                }) => {
+                    let bare = text.trim_end_matches(".zn");
+                    return Err(
+                        ZunoError::new(pos, "'use' takes the file name without quotes")
+                            .hint(format!("write: use {bare}")),
+                    );
+                }
+                Some(t) => {
+                    return Err(ZunoError::new(
+                        t.pos,
+                        format!(
+                            "expected a file name after 'use', like: use tools, found '{}'",
+                            t.kind
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(ZunoError::new(
+                        token.pos,
+                        "expected a file name after 'use', like: use tools",
+                    ));
+                }
+            }
+            // `use shop/tools`: a file in a folder inside the program's folder.
+            if self.peek_is(&TokenKind::Slash) {
+                self.advance();
+                continue;
+            }
+            // `use tools.zn` (the dot is caught by the lexer) and `use tools, shop`.
+            if self.peek_is(&TokenKind::Comma) {
+                let t = self.peek().cloned().expect("checked");
+                return Err(ZunoError::new(t.pos, "'use' takes one file")
+                    .hint("write one 'use' line for each file"));
+            }
+            return Ok(Stmt::Use {
+                path,
+                pos: token.pos,
+            });
+        }
     }
 
     /// An instruction written the way another language would write it,
@@ -1910,6 +2005,10 @@ print(menu)";
             "write it in full: count = count - ..."
         );
         assert_eq!(hint("import math").0, "Zuno has no 'import'");
+        assert_eq!(
+            hint("import math").1,
+            "to use another file, write: use math"
+        );
         assert_eq!(hint("switch x {\n}").1, "use if ... else if ... else");
         assert_eq!(hint("echo \"hi\"").1, "use print, like: print(\"hi\")");
         assert_eq!(hint("puts total").1, "use print, like: print(total)");
@@ -1972,5 +2071,35 @@ print(menu)";
         );
         // A block still needs its value first.
         assert_eq!(error("if {\n}").message, "expected a value after 'if'");
+    }
+
+    #[test]
+    fn use_lines() {
+        assert_eq!(show("use tools"), "use tools");
+        assert_eq!(show("use shop/tools\nprint(1)"), "use shop/tools\nprint(1)");
+    }
+
+    #[test]
+    fn use_mistakes() {
+        let late = error("print(1)\nuse tools");
+        assert_eq!(
+            late.message,
+            "'use' must be at the top of the file, before other code"
+        );
+        assert_eq!(
+            error("if true {\n  use tools\n}").message,
+            "'use' can only be at the top of the file"
+        );
+        let quoted = error("use \"tools.zn\"");
+        assert_eq!(quoted.message, "'use' takes the file name without quotes");
+        assert_eq!(quoted.hint.unwrap(), "write: use tools");
+        assert_eq!(
+            error("use tools, shop").hint.unwrap(),
+            "write one 'use' line for each file"
+        );
+        assert_eq!(
+            error("use").message,
+            "expected a file name after 'use', like: use tools"
+        );
     }
 }

@@ -16,10 +16,19 @@ All notable changes to Zuno are listed here.
 - Hints for dots from other languages: `cart.push(5)` → `use add(cart, ...)`, `name.length` →
   `use len(name)`, `prices.apple` → `prices["apple"]`.
 - `examples/maps.zn`.
+- **Modules:** `use tools` gives a program the functions and `let` values of `tools.zn`, from
+  the program's folder (or a folder inside it: `use shop/tools`). A used file can only have
+  `fn`, `let` and `use`, so using it never runs hidden code. `use` lines go at the top. Each file
+  is loaded once; two files that use each other get a clear mistake; a name in two files is a
+  mistake that says where each comes from. Mistakes in a used file show that file's name and
+  line, and calls between files are listed: `in tax(), called at tools.zn line 4`.
+- `examples/shop/`: a bill that uses the shop's tools.
 
 ### Changed
 
-- `keys` and `values` are now built in, so they can't be used as names.
+- `keys` and `values` are now built in, and `use` is a keyword, so they can't be used as names.
+- The hint for `import` (and `include`, `require`) now says: `to use another file, write: use
+  tools`.
 
 ## [0.3.0] - 2026-12-25
 
