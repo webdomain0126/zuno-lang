@@ -2,11 +2,11 @@
 // Run it with: zuno run examples/loops.zn
 
 // Add up 1 to 100 with for (both ends included)
-var sum = 0
+var total = 0
 for i in 1..100 {
-    sum = sum + i
+    total = total + i
 }
-print(sum)            // 5050
+print(total)          // 5050
 
 // Count down with while
 var n = 3

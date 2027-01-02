@@ -1,0 +1,23 @@
+// Types are optional. Add them where they help you read the code.
+
+let shop: text = "Tisa's Fruit Shop"
+var prices: map of number = {"apple": 120, "pear": 80}
+prices["kiwi"] = 60
+
+fn with_tax(price: number) -> number {
+    return price + price * 0.15
+}
+
+fn receipt_line(name: text, price: number) -> text {
+    return name + ": " + text(with_tax(price))
+}
+
+var receipt: list of text = []
+for fruit in prices {
+    add(receipt, receipt_line(fruit, prices[fruit]))
+}
+
+print(shop)
+print(join(receipt, "\n"))
+
+// Try it: change 60 above to "sixty" and run again.

@@ -31,7 +31,7 @@ use crate::hints;
 use crate::lexer;
 use crate::lexer::quoted;
 use crate::number::{self, Number};
-use crate::parser::{self, BinaryOp, Expr, Function, LogicOp, Stmt};
+use crate::parser::{self, BinaryOp, Expr, Function, LogicOp, Stmt, Type};
 
 /// A Zuno value.
 #[derive(Debug, Clone, PartialEq)]
@@ -196,6 +196,9 @@ struct Variable {
     /// `true` for `var`, `false` for `let` (and for parameters and `for`
     /// counters).
     can_change: bool,
+    /// The type, if one was written (`var price: number = 120`): every new
+    /// value is checked against it.
+    kind: Option<Type>,
 }
 
 type Scope = HashMap<String, Variable>;
@@ -262,6 +265,9 @@ pub struct Interpreter {
     current_file: Option<String>,
     /// Where the names from used files come from: "tax" → "tools.zn".
     origins: HashMap<String, String>,
+    /// The running function's name and what it must give back, if it has
+    /// `-> type`.
+    returns: Option<(String, Type)>,
 }
 
 impl Interpreter {
@@ -455,6 +461,7 @@ impl Interpreter {
             Stmt::Let {
                 name,
                 can_change,
+                kind,
                 value,
                 pos,
             } => {
@@ -464,15 +471,41 @@ impl Interpreter {
                 if self.is_known(name) {
                     return Err(self.clash(name, *pos));
                 }
+                let value_pos = value.start();
                 let value = self.evaluate(value, show)?;
-                self.create(name, value, *can_change);
+                if let Some(kind) = kind
+                    && !fits(&value, kind)
+                {
+                    return Err(ZunoError::new(
+                        value_pos,
+                        format!(
+                            "'{name}' must be {} (: {kind}), but this is {}",
+                            a(kind),
+                            describe(&value)
+                        ),
+                    ));
+                }
+                self.create(name, value, *can_change, kind.clone());
                 Ok(Flow::Next)
             }
 
             Stmt::Assign { name, value, pos } => {
                 self.changeable(name, *pos)?;
+                let value_pos = value.start();
                 let value = self.evaluate(value, show)?;
                 if let Some(variable) = self.find_mut(name) {
+                    if let Some(kind) = &variable.kind
+                        && !fits(&value, kind)
+                    {
+                        return Err(ZunoError::new(
+                            value_pos,
+                            format!(
+                                "'{name}' is {} (: {kind}), so it can't become {}",
+                                a(kind),
+                                describe(&value)
+                            ),
+                        ));
+                    }
                     variable.value = value;
                 }
                 Ok(Flow::Next)
@@ -489,8 +522,27 @@ impl Interpreter {
                 for index in indexes {
                     numbers.push((self.evaluate(index, show)?, index.start()));
                 }
+                let value_pos = value.start();
                 let value = self.evaluate(value, show)?;
                 let variable = self.find_mut(name).expect("checked by changeable");
+                // `prices[1] = "x"` in a `list of number`: the type one
+                // level down for each `[ ]`.
+                if let Some(kind) = variable
+                    .kind
+                    .as_ref()
+                    .and_then(|k| inner_type(k, numbers.len()))
+                    && !fits(&value, kind)
+                {
+                    return Err(ZunoError::new(
+                        value_pos,
+                        format!(
+                            "'{name}' holds {} (: {}), so this can't be {}",
+                            plural(kind),
+                            variable.kind.as_ref().expect("checked"),
+                            describe(&value)
+                        ),
+                    ));
+                }
                 set_item(&mut variable.value, name, &numbers, value)?;
                 Ok(Flow::Next)
             }
@@ -558,6 +610,7 @@ impl Interpreter {
                         Variable {
                             value: Value::Number(i.clone()),
                             can_change: false,
+                            kind: None,
                         },
                     );
                     self.scopes.push(scope);
@@ -603,6 +656,7 @@ impl Interpreter {
                         Variable {
                             value: item.clone(),
                             can_change: false,
+                            kind: None,
                         },
                     );
                     self.scopes.push(scope);
@@ -622,12 +676,30 @@ impl Interpreter {
                 Ok(Flow::Next)
             }
 
-            Stmt::Return { value, .. } => {
-                let value = match value {
+            Stmt::Return { value, pos } => {
+                let result = match value {
                     Some(expr) => Some(self.evaluate(expr, show)?),
                     None => None,
                 };
-                Ok(Flow::Return(value))
+                // `fn tax(p) -> number`: what it gives back is checked.
+                if let Some((function, kind)) = &self.returns {
+                    let wrong = match &result {
+                        Some(v) if !fits(v, kind) => Some(describe(v)),
+                        Some(_) => None,
+                        None => Some("nothing".to_string()),
+                    };
+                    if let Some(wrong) = wrong {
+                        let at = value.as_ref().map_or(*pos, Expr::start);
+                        return Err(ZunoError::new(
+                            at,
+                            format!(
+                                "'{function}' must give back {} (-> {kind}), but this is {wrong}",
+                                a(kind)
+                            ),
+                        ));
+                    }
+                }
+                Ok(Flow::Return(result))
             }
         }
     }
@@ -952,13 +1024,28 @@ impl Interpreter {
 
         // The values are calculated where the call is written...
         let mut params = Scope::new();
-        for (param, arg) in function.params.iter().zip(args) {
+        for ((param, kind), arg) in function.params.iter().zip(&function.param_types).zip(args) {
             let value = self.evaluate(arg, show)?;
+            // `tax(price: number)`: checked where the call is written, so
+            // the mistake points at the wrong value.
+            if let Some(kind) = kind
+                && !fits(&value, kind)
+            {
+                return Err(ZunoError::new(
+                    arg.start(),
+                    format!(
+                        "'{param}' in {name}() must be {} (: {kind}), but this is {}",
+                        a(kind),
+                        describe(&value)
+                    ),
+                ));
+            }
             params.insert(
                 param.clone(),
                 Variable {
                     value,
                     can_change: false,
+                    kind: kind.clone(),
                 },
             );
         }
@@ -969,9 +1056,25 @@ impl Interpreter {
         let caller_file = std::mem::replace(&mut self.current_file, callee_file.clone());
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![params]);
         let saved_in_function = std::mem::replace(&mut self.in_function, true);
+        let returns = function
+            .returns
+            .clone()
+            .map(|kind| (name.to_string(), kind));
+        let saved_returns = std::mem::replace(&mut self.returns, returns);
         self.calls += 1;
-        let flow = self.block(&function.body, show);
+        let mut flow = self.block(&function.body, show);
+        // `-> number`, but the function ended without `return`.
+        if let (Ok(Flow::Next), Some(kind)) = (&flow, &function.returns) {
+            flow = Err(ZunoError::new(
+                function.pos,
+                format!(
+                    "'{name}' must give back {} (-> {kind}), but it ended without 'return'",
+                    a(kind)
+                ),
+            ));
+        }
         self.calls -= 1;
+        self.returns = saved_returns;
         self.in_function = saved_in_function;
         self.scopes = saved_scopes;
         self.current_file = caller_file;
@@ -1251,6 +1354,21 @@ impl Interpreter {
         self.changeable(list_name, *list_pos)?;
         let second = self.evaluate(&args[1], show)?;
         let variable = self.find_mut(list_name).expect("checked by changeable");
+        // `add(cart, "x")` to a `list of number`.
+        if name == "add"
+            && let Some(kind) = &variable.kind
+            && let Some(inner) = inner_type(kind, 1)
+            && !fits(&second, inner)
+        {
+            return Err(ZunoError::new(
+                args[1].start(),
+                format!(
+                    "'{list_name}' holds {} (: {kind}), so it can't take {}",
+                    plural(inner),
+                    describe(&second)
+                ),
+            ));
+        }
         if let Value::Map(map) = &mut variable.value {
             if name == "add" {
                 return Err(ZunoError::new(
@@ -1335,8 +1453,12 @@ impl Interpreter {
     // ---- the notebook ----
 
     /// Writes a new variable in the innermost block (or the top level).
-    fn create(&mut self, name: &str, value: Value, can_change: bool) {
-        let variable = Variable { value, can_change };
+    fn create(&mut self, name: &str, value: Value, can_change: bool, kind: Option<Type>) {
+        let variable = Variable {
+            value,
+            can_change,
+            kind,
+        };
         match self.scopes.last_mut() {
             Some(scope) => scope.insert(name.to_string(), variable),
             None => self.globals.insert(name.to_string(), variable),
@@ -1793,10 +1915,75 @@ fn binary(op: BinaryOp, left: Value, right: Value, pos: Pos) -> Result<Value, Zu
     }
 }
 
+// ---- types ----
+
+/// Does the value fit the type? A list or map fits when every value in it
+/// does, so an empty list fits any `list of ...`.
+fn fits(value: &Value, kind: &Type) -> bool {
+    match (value, kind) {
+        (Value::Number(_), Type::Number)
+        | (Value::Text(_), Type::Text)
+        | (Value::Bool(_), Type::Bool) => true,
+        (Value::List(list), Type::List(inner)) => list.items.iter().all(|v| fits(v, inner)),
+        (Value::Map(map), Type::Map(inner)) => map.entries.values().all(|v| fits(v, inner)),
+        _ => false,
+    }
+}
+
+/// The type in words, for one value: "a number", "a list of numbers".
+fn a(kind: &Type) -> String {
+    match kind {
+        Type::Number => "a number".to_string(),
+        Type::Text => "text".to_string(),
+        Type::Bool => "true/false".to_string(),
+        Type::List(inner) => format!("a list of {}", plural(inner)),
+        Type::Map(inner) => format!("a map of {}", plural(inner)),
+    }
+}
+
+/// The type in words, for many values: "numbers", "lists of text".
+fn plural(kind: &Type) -> String {
+    match kind {
+        Type::Number => "numbers".to_string(),
+        Type::Text => "text".to_string(),
+        Type::Bool => "true/false values".to_string(),
+        Type::List(inner) => format!("lists of {}", plural(inner)),
+        Type::Map(inner) => format!("maps of {}", plural(inner)),
+    }
+}
+
+/// A value in words, for a type mistake: "text", "a list of text".
+fn describe(value: &Value) -> String {
+    match value {
+        Value::List(list) => match list.items.first() {
+            Some(first) => format!("a list of {}", first.kinds()),
+            None => "an empty list".to_string(),
+        },
+        Value::Map(map) => match map.first() {
+            Some(first) => format!("a map of {}", first.kinds()),
+            None => "an empty map".to_string(),
+        },
+        other => other.kind().to_string(),
+    }
+}
+
+/// The type `levels` steps inside: `list of list of number` one step in
+/// is `list of number`. None when the type doesn't go that deep.
+fn inner_type(kind: &Type, levels: usize) -> Option<&Type> {
+    let mut kind = kind;
+    for _ in 0..levels {
+        kind = match kind {
+            Type::List(inner) | Type::Map(inner) => inner,
+            _ => return None,
+        };
+    }
+    Some(kind)
+}
+
 /// The known name that is closest to `name`, if it is close enough to be a
 /// typo: 1 letter different for short names (2 to 4 letters), 2 for longer
 /// ones, and never for 1-letter names.
-fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+pub fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let limit = match name.chars().count() {
         0..=1 => 0,
         2..=4 => 1,
@@ -3137,6 +3324,90 @@ print(exists(\"nope.txt\"))";
         assert_eq!(
             error("let keys = 1"),
             "error at 5: 'keys' is built into Zuno: choose another name"
+        );
+    }
+
+    // ---- v0.5: optional types ----
+
+    #[test]
+    fn typed_code_runs_like_untyped_code() {
+        let code = "var price: number = 120\nprice = 150\nfn tax(p: number) -> number {\n    return p * 0.15\n}\nprint(tax(price))\nvar cart: list of number = []\nadd(cart, 5)\nlet m: map of text = {\"a\": \"x\"}\nlet ok: bool = 1 > 0\nprint(cart)\nprint(m)\nprint(ok)";
+        assert_eq!(calc(code), "22.5\n[5]\n{\"a\": \"x\"}\ntrue");
+        // Types are optional: mixing typed and untyped names is fine.
+        assert_eq!(
+            calc("fn f(a, b: number) {\n    return a + b\n}\nprint(f(1, 2))"),
+            "3"
+        );
+    }
+
+    #[test]
+    fn a_typed_name_keeps_its_type() {
+        assert_eq!(
+            error("let name: text = 5"),
+            "error at 18: 'name' must be text (: text), but this is a number"
+        );
+        assert_eq!(
+            error("var price: number = 120\nprice = \"cheap\""),
+            "error at 9: 'price' is a number (: number), so it can't become text"
+        );
+        // Without a type, a var can still change kind, as before.
+        assert_eq!(calc("var x = 1\nx = \"a\"\nprint(x)"), "a");
+    }
+
+    #[test]
+    fn lists_and_maps_check_every_value() {
+        assert_eq!(
+            error("let p: list of number = [1, \"a\"]"),
+            "error at 29: a list holds one kind of value: item 1 is a number, but item 2 is text"
+        );
+        assert_eq!(
+            error("let p: list of number = [\"a\"]"),
+            "error at 25: 'p' must be a list of numbers (: list of number), but this is a list of text"
+        );
+        assert_eq!(
+            error("var cart: list of number = []\nadd(cart, \"apple\")"),
+            "error at 11: 'cart' holds numbers (: list of number), so it can't take text"
+        );
+        assert_eq!(
+            error("var grid: list of list of number = [[1]]\ngrid[1][1] = \"x\""),
+            "error at 14: 'grid' holds numbers (: list of list of number), so this can't be text"
+        );
+        assert_eq!(
+            error("var m: map of number = {}\nm[\"a\"] = \"x\""),
+            "error at 10: 'm' holds numbers (: map of number), so this can't be text"
+        );
+        // An empty list fits any list type.
+        assert_eq!(calc("let e: list of text = []\nprint(len(e))"), "0");
+    }
+
+    #[test]
+    fn typed_parameters_are_checked_at_the_call() {
+        assert_eq!(
+            error("fn tax(p: number) -> number {\n    return p * 0.15\n}\nprint(tax(\"hello\"))"),
+            "error at 11: 'p' in tax() must be a number (: number), but this is text"
+        );
+    }
+
+    #[test]
+    fn typed_results_are_checked_at_the_return() {
+        assert_eq!(
+            error("fn f(x) -> text {\n    return 5\n}\nprint(f(1))"),
+            "error at 12: 'f' must give back text (-> text), but this is a number\n  in f()"
+        );
+        assert_eq!(
+            error("fn f(x) -> number {\n    return\n}\nf(1)"),
+            "error at 5: 'f' must give back a number (-> number), but this is nothing\n  in f()"
+        );
+        assert_eq!(
+            error("fn f(x) -> number {\n    print(x)\n}\nf(1)"),
+            "error at 4: 'f' must give back a number (-> number), but it ended without 'return'\n  in f()"
+        );
+        // Inside a function, a call to another function keeps its own rules.
+        assert_eq!(
+            calc(
+                "fn inner() -> text {\n    return \"a\"\n}\nfn outer() -> number {\n    let s = inner()\n    return len(s)\n}\nprint(outer())"
+            ),
+            "1"
         );
     }
 }

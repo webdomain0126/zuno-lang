@@ -2,6 +2,19 @@
 
 All notable changes to Zuno are listed here.
 
+## [Unreleased]
+
+### Added
+
+- Optional types: `let price: number = 120`, `var cart: list of number = []`,
+  `fn tax(price: number) -> number { ... }`. Type words: `number`, `text`, `bool`,
+  `list of ...`, `map of ...`.
+- Types are checked while running: in `let`, changes, list and map items, `add()`, calls and
+  `return`, with the mistake shown at the wrong value.
+- Hints for types from other languages (`int`, `string`, `boolean`, `array`, `list<number>`,
+  `fn f(a): number`, `int n = 5`) and for typos (`numbr` → `number`).
+- `examples/types.zn`.
+
 ## [0.4.0] - 2026-12-30
 
 ### Added

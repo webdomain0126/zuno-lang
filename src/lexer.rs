@@ -58,6 +58,8 @@ pub enum TokenKind {
     Equals,
     /// `==`
     EqualEqual,
+    /// `->`: what a function gives back, like `fn tax(p) -> number {`.
+    Arrow,
     /// `!=`
     NotEqual,
     /// `<`
@@ -129,6 +131,7 @@ impl fmt::Display for TokenKind {
             TokenKind::Not => write!(f, "not"),
             TokenKind::Equals => write!(f, "="),
             TokenKind::EqualEqual => write!(f, "=="),
+            TokenKind::Arrow => write!(f, "->"),
             TokenKind::NotEqual => write!(f, "!="),
             TokenKind::Less => write!(f, "<"),
             TokenKind::LessEqual => write!(f, "<="),
@@ -340,6 +343,7 @@ fn tokenize_lines(text: &str) -> Result<Vec<Token>, ZunoError> {
         let next = chars.get(i + 1).copied();
         let double = match (c, next) {
             ('=', Some('=')) => Some(TokenKind::EqualEqual),
+            ('-', Some('>')) => Some(TokenKind::Arrow),
             ('!', Some('=')) => Some(TokenKind::NotEqual),
             ('<', Some('=')) => Some(TokenKind::LessEqual),
             ('>', Some('=')) => Some(TokenKind::GreaterEqual),

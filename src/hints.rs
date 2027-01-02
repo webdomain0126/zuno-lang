@@ -36,9 +36,19 @@ pub fn statement_word(word: &str, next: Option<&str>) -> Option<(String, String)
             format!("use 'let' for a value that never changes, like: let {name} = 0")
         }
         "int" | "float" | "double" | "string" | "str" | "bool" | "char" | "long" | "auto" => {
+            let zuno = match word {
+                "int" | "float" | "double" | "long" => Some("number"),
+                "string" | "str" | "char" => Some("text"),
+                "bool" => Some("bool"),
+                _ => None,
+            };
+            let hint = match zuno {
+                Some(t) => format!("write: let {name}: {t} = ... (or just let {name} = ...)"),
+                None => format!("just write: let {name} = ... (or var if it changes)"),
+            };
             return Some((
-                format!("Zuno doesn't write types like '{word}'"),
-                format!("just write: let {name} = ... (or var if it changes)"),
+                format!("Zuno doesn't write types like '{word}' first"),
+                hint,
             ));
         }
         "switch" | "match" | "case" => "use if ... else if ... else".to_string(),
@@ -84,6 +94,39 @@ pub fn dot(name: &str, word: &str) -> (String, String) {
         _ => format!("to look up a name in a map, write {name}[\"{word}\"]"),
     };
     ("Zuno doesn't use '.' after a name".to_string(), hint)
+}
+
+/// A word that is not a Zuno type, after `:` or `->`. Types from other
+/// languages get the Zuno word.
+pub fn type_word(word: &str) -> (String, String) {
+    let zuno = match word {
+        "int" | "integer" | "float" | "double" | "decimal" | "long" | "i32" | "i64" | "u32"
+        | "u64" | "f32" | "f64" | "usize" | "Number" | "num" => "number",
+        "string" | "str" | "String" | "char" | "Text" => "text",
+        "boolean" | "Boolean" | "Bool" => "bool",
+        "array" | "Array" | "Vec" | "vec" | "List" => "list of ...",
+        "dict" | "Dict" | "object" | "HashMap" | "Map" | "Record" => "map of ...",
+        _ => {
+            let close = crate::interpreter::closest(
+                word,
+                ["number", "text", "bool", "list", "map"].into_iter(),
+            );
+            let hint = match close {
+                Some(close) => format!("did you mean '{close}'?"),
+                None => "the types are: number, text, bool, list of ..., map of ...".to_string(),
+            };
+            return (format!("'{word}' is not a type"), hint);
+        }
+    };
+    let extra = if zuno == "number" {
+        " (Zuno has one kind of number, and it is exact)"
+    } else {
+        ""
+    };
+    (
+        format!("Zuno has no '{word}' type"),
+        format!("write: {zuno}{extra}"),
+    )
 }
 
 #[cfg(test)]

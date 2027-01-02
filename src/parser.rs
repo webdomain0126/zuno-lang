@@ -203,9 +203,44 @@ pub struct Function {
     pub name: String,
     /// The names of the values it needs, in order.
     pub params: Vec<String>,
+    /// The type of each parameter, if one is written: `price: number`.
+    pub param_types: Vec<Option<Type>>,
+    /// What it gives back, if written: `-> number`.
+    pub returns: Option<Type>,
     pub body: Vec<Stmt>,
     /// Where the function's name is.
     pub pos: Pos,
+}
+
+/// A type: the kind of value a name holds. Types are optional: they are
+/// written only where a programmer wants Zuno to check.
+/// `let price: number = 120`, `fn tax(price: number) -> number {`
+#[derive(Debug, Clone, PartialEq)]
+pub enum Type {
+    Number,
+    Text,
+    Bool,
+    /// `list of number`
+    List(Box<Type>),
+    /// `map of number`: the values; the names are always text.
+    Map(Box<Type>),
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Type::Number => write!(f, "number"),
+            Type::Text => write!(f, "text"),
+            Type::Bool => write!(f, "bool"),
+            Type::List(inner) => write!(f, "list of {inner}"),
+            Type::Map(inner) => write!(f, "map of {inner}"),
+        }
+    }
+}
+
+/// `: number` after a name, when there is one.
+fn typed(kind: &Option<Type>) -> String {
+    kind.as_ref().map_or(String::new(), |t| format!(": {t}"))
 }
 
 /// One instruction (a "statement"). Zuno runs them from top to bottom.
@@ -216,6 +251,8 @@ pub enum Stmt {
     Let {
         name: String,
         can_change: bool,
+        /// The type, if written: `let price: number = 120`.
+        kind: Option<Type>,
         value: Expr,
         pos: Pos,
     },
@@ -284,11 +321,12 @@ impl fmt::Display for Stmt {
             Stmt::Let {
                 name,
                 can_change,
+                kind,
                 value,
                 ..
             } => {
                 let word = if *can_change { "var" } else { "let" };
-                write!(f, "{word} {name} = {value}")
+                write!(f, "{word} {name}{} = {value}", typed(kind))
             }
             Stmt::Assign { name, value, .. } => write!(f, "{name} = {value}"),
             Stmt::SetItem {
@@ -329,13 +367,25 @@ impl fmt::Display for Stmt {
             Stmt::ForEach {
                 name, list, body, ..
             } => write!(f, "for {name} in {list} {}", block(body)),
-            Stmt::Fn(function) => write!(
-                f,
-                "fn {}({}) {}",
-                function.name,
-                function.params.join(", "),
-                block(&function.body)
-            ),
+            Stmt::Fn(function) => {
+                let params: Vec<String> = function
+                    .params
+                    .iter()
+                    .zip(&function.param_types)
+                    .map(|(name, kind)| format!("{name}{}", typed(kind)))
+                    .collect();
+                let returns = function
+                    .returns
+                    .as_ref()
+                    .map_or(String::new(), |t| format!(" -> {t}"));
+                write!(
+                    f,
+                    "fn {}({}){returns} {}",
+                    function.name,
+                    params.join(", "),
+                    block(&function.body)
+                )
+            }
             Stmt::Return { value: None, .. } => write!(f, "return"),
             Stmt::Return {
                 value: Some(value), ..
@@ -493,11 +543,13 @@ impl Parser<'_> {
                 self.advance();
                 let can_change = token.kind == TokenKind::Var;
                 let (name, pos) = self.name_after(&token.kind)?;
+                let kind = self.maybe_type()?;
                 self.expect_equals(&name)?;
                 let value = self.value_after("=")?;
                 Ok(Stmt::Let {
                     name,
                     can_change,
+                    kind,
                     value,
                     pos,
                 })
@@ -738,6 +790,7 @@ impl Parser<'_> {
         };
         self.advance();
         let mut params: Vec<String> = Vec::new();
+        let mut param_types = Vec::new();
         if self.peek_is(&TokenKind::RightParen) {
             self.advance();
         } else {
@@ -750,6 +803,7 @@ impl Parser<'_> {
                     ));
                 }
                 params.push(param);
+                param_types.push(self.maybe_type()?);
                 match self.peek() {
                     Some(t) if t.kind == TokenKind::Comma => self.advance(),
                     Some(t) if t.kind == TokenKind::RightParen => {
@@ -767,15 +821,92 @@ impl Parser<'_> {
             }
         }
 
+        // What it gives back: `-> number`.
+        let returns = if self.peek_is(&TokenKind::Arrow) {
+            self.advance();
+            Some(self.type_after("->")?)
+        } else {
+            // `fn tax(p): number {` from TypeScript.
+            if let Some(t) = self.peek().cloned()
+                && t.kind == TokenKind::Colon
+            {
+                return Err(ZunoError::new(t.pos, "a function's type comes after '->'")
+                    .hint(format!("write: fn {name}(...) -> number {{")));
+            }
+            None
+        };
+
         self.in_function = true;
         let body = self.block();
         self.in_function = false;
         Ok(Stmt::Fn(Rc::new(Function {
             name,
             params,
+            param_types,
+            returns,
             body: body?,
             pos,
         })))
+    }
+
+    /// `: number` after a name, if there is one.
+    fn maybe_type(&mut self) -> Result<Option<Type>, ZunoError> {
+        if !self.peek_is(&TokenKind::Colon) {
+            return Ok(None);
+        }
+        self.advance();
+        Ok(Some(self.type_after(":")?))
+    }
+
+    /// A type: `number`, `text`, `bool`, `list of ...` or `map of ...`.
+    /// The words are ordinary names everywhere else (`text(5)` still
+    /// works), so they are only read as types here.
+    fn type_after(&mut self, after: &str) -> Result<Type, ZunoError> {
+        let Some(token) = self.peek().cloned() else {
+            return Err(ZunoError::new(
+                self.end_pos(),
+                format!("expected a type after '{after}', like: number"),
+            ));
+        };
+        let TokenKind::Name(word) = &token.kind else {
+            return Err(ZunoError::new(
+                token.pos,
+                format!(
+                    "expected a type after '{after}', like: number, found '{}'",
+                    token.kind
+                ),
+            ));
+        };
+        self.advance();
+        match word.as_str() {
+            "number" => Ok(Type::Number),
+            "text" => Ok(Type::Text),
+            "bool" => Ok(Type::Bool),
+            "list" | "map" => {
+                match self.peek().cloned() {
+                    Some(Token {
+                        kind: TokenKind::Name(of),
+                        ..
+                    }) if of == "of" => self.advance(),
+                    // `list<number>`, `list[number]`: other languages' way.
+                    other => {
+                        let at = other.map_or(self.end_pos(), |t| t.pos);
+                        return Err(ZunoError::new(at, format!("expected 'of' after '{word}'"))
+                            .hint(format!("write: {word} of number")));
+                    }
+                }
+                let inner = Box::new(self.type_after("of")?);
+                Ok(if word == "list" {
+                    Type::List(inner)
+                } else {
+                    Type::Map(inner)
+                })
+            }
+            other => {
+                let (message, hint) = hints::type_word(other);
+                Err(ZunoError::new(token.pos, message).hint(hint))
+            }
+        }
     }
 
     /// `use tools` or `use shop/tools`.
@@ -2012,7 +2143,14 @@ print(menu)";
         assert_eq!(hint("switch x {\n}").1, "use if ... else if ... else");
         assert_eq!(hint("echo \"hi\"").1, "use print, like: print(\"hi\")");
         assert_eq!(hint("puts total").1, "use print, like: print(total)");
-        assert_eq!(hint("int n = 5").0, "Zuno doesn't write types like 'int'");
+        assert_eq!(
+            hint("int n = 5").0,
+            "Zuno doesn't write types like 'int' first"
+        );
+        assert_eq!(
+            hint("int n = 5").1,
+            "write: let n: number = ... (or just let n = ...)"
+        );
     }
 
     #[test]
@@ -2100,6 +2238,62 @@ print(menu)";
         assert_eq!(
             error("use").message,
             "expected a file name after 'use', like: use tools"
+        );
+    }
+
+    #[test]
+    fn types() {
+        assert_eq!(show("let price: number = 120"), "let price: number = 120");
+        assert_eq!(
+            show("var grid: list of list of text = []"),
+            "var grid: list of list of text = []"
+        );
+        assert_eq!(show("let m: map of bool = {}"), "let m: map of bool = {}");
+        assert_eq!(
+            show("fn tax(price: number, note) -> number {\n    return price\n}"),
+            "fn tax(price: number, note) -> number { return price }"
+        );
+        // The type words are ordinary names elsewhere: text() still works.
+        assert_eq!(show("let number = text(5)"), "let number = text(5)");
+    }
+
+    #[test]
+    fn type_mistakes() {
+        let hint = |code: &str| {
+            let e = error(code);
+            (e.message, e.hint.unwrap_or_default())
+        };
+        assert_eq!(
+            hint("let x: int = 5"),
+            (
+                "Zuno has no 'int' type".to_string(),
+                "write: number (Zuno has one kind of number, and it is exact)".to_string()
+            )
+        );
+        assert_eq!(hint("let s: string = \"a\"").1, "write: text");
+        assert_eq!(hint("let b: boolean = true").1, "write: bool");
+        assert_eq!(hint("let a: array = []").1, "write: list of ...");
+        assert_eq!(
+            hint("let x: numbr = 5"),
+            (
+                "'numbr' is not a type".to_string(),
+                "did you mean 'number'?".to_string()
+            )
+        );
+        assert_eq!(
+            hint("let x: list<number> = []"),
+            (
+                "expected 'of' after 'list'".to_string(),
+                "write: list of number".to_string()
+            )
+        );
+        assert_eq!(
+            hint("fn f(a): number {\n}").0,
+            "a function's type comes after '->'"
+        );
+        assert_eq!(
+            error("let x: = 5").message,
+            "expected a type after ':', like: number, found '='"
         );
     }
 }

@@ -118,6 +118,8 @@ zuno> exit
 | `for fruit in prices { ... }` | once for each name, in the order they were added |
 | `use tools` | the functions and `let` values of `tools.zn` (next to the program) |
 | `use shop/tools` | the same, from a folder inside the program's folder |
+| `let price: number = 120` | a type (optional): `number`, `text`, `bool`, `list of number`, `map of text` |
+| `fn tax(price: number) -> number { ... }` | types for a function's values and what it gives back |
 | `// a note` | a comment: Zuno ignores it |
 
 One instruction per line, with no `;`. Inside `[ ]` and `( )`, an instruction can go over
@@ -207,7 +209,7 @@ Why Zuno looks the way it does: see [DESIGN.md](DESIGN.md).
 - [x] **v0.2**: lists, `sum` / `min` / `max` / `has` / `sort` / `round`, long lists over several lines
 - [x] **v0.3**: reading and writing files, text tools, better errors (hints for other languages, colours)
 - [x] **v0.4**: maps (key → value) and modules (`use`)
-- [ ] **v0.5** (Sep 2027): optional types (`let x: number`)
+- [ ] **v0.5**: optional types (`let x: number`): done in `main`, not released yet
 - [ ] **v1.0** (Dec 2027): a faster engine, a docs website, stable
 
 ## License

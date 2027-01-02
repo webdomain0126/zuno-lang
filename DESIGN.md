@@ -187,6 +187,34 @@ error in tools.zn at line 8, col 18: division by zero
   in share(), called at line 3
 ```
 
+## Types
+
+Decided together in v0.5:
+
+1. **Optional.** `let price = 120` works as before. A type is extra: `let price: number = 120`.
+   Typed and untyped names can be mixed in one program, even in one function.
+2. **Five type words**: `number`, `text`, `bool`, `list of ...` and `map of ...`, which can go
+   inside each other (`list of list of number`, `map of list of text`). Plain words, so a
+   beginner can read them aloud. There is one `number`, because Zuno's numbers are exact.
+3. **Functions**: `fn tax(price: number) -> number { ... }`. The `->` says what the function
+   gives back.
+4. **Checked while running**, at the place of the mistake: the wrong value in a `let`, a
+   change (`price = "cheap"`), a list item (`add(cart, "apple")`, `grid[1][1] = "x"`), a call
+   (`tax("hello")`), or a `return`. A function with `-> number` that ends without `return`
+   is a mistake too. A type stays with its name, so a typed `var` keeps its type forever.
+5. **A list or map fits when every value in it fits**, so `[]` and `{}` fit any list or map.
+6. **Other languages' types get a hint**: `int`, `float` → `number`; `string` → `text`;
+   `boolean` → `bool`; `array` → `list of ...`; `list<number>` → `list of number`;
+   `fn f(a): number` → `fn f(a) -> number`; `int n = 5` → `let n: number = 5`.
+7. `number`, `text` and the other type words are still ordinary names everywhere else, so
+   `text(5)` keeps working.
+
+```
+error at line 2, col 9: 'price' is a number (: number), so it can't become text
+  2 | price = "cheap"
+    |         ^
+```
+
 ## More built-ins
 
 Decided together in v0.2: `sum`, `min`, `max`, `has`, `sort` and `round`, all in the same
